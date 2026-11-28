@@ -33,8 +33,13 @@ directory = "public"
 binding = "ASSETS"
 html_handling = "none"
 not_found_handling = "single-page-application"
-# Protocol and API routes must reach the Worker before SPA asset fallback.
-run_worker_first = true
+# Public assets are served without a billed Worker invocation. Keep application,
+# OAuth and API paths Worker-first, including HTML navigation and missing routes.
+run_worker_first = [
+  "/*", "!/css/*", "!/js/*", "!/images/*", "!/favicon.ico", "!/favicon.svg",
+  "!/favicon-96x96.png", "!/logo.svg", "!/apple-touch-icon.png",
+  "!/web-app-manifest-192x192.png", "!/web-app-manifest-512x512.png", "!/site.webmanifest"
+]
 
 [[d1_databases]]
 binding = "DB"

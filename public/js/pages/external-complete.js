@@ -18,14 +18,14 @@ async function acceptHandoff(api, navigate, ticket) {
 export async function renderExternalComplete(app, api, navigate) {
   const ticket = new URLSearchParams(window.location.search).get('ticket') || '';
   app.innerHTML = `
-    <div class="container external-complete-container">
+    <main class="container external-complete-container auth-task">
       <div class="logo">
-        <img src="/logo.svg" alt="SEKAI Pass" width="300" />
+        <img src="/logo.svg" alt="SEKAI Pass" width="200" />
       </div>
-      <div id="error-message" class="error" style="display: none;"></div>
-      <div id="external-complete-loading" class="external-complete-loading">正在完成登录...</div>
+      <div id="error-message" class="error" role="alert" style="display: none;"></div>
+      <div id="external-complete-loading" class="external-complete-loading" role="status">正在完成登录...</div>
       <div id="external-profile-root"></div>
-    </div>
+    </main>
   `;
 
   if (!ticket) {
@@ -55,12 +55,20 @@ export async function renderExternalComplete(app, api, navigate) {
   const root = document.getElementById('external-profile-root');
   if (pending.account_exists) {
     root.innerHTML = `
-      <h1 class="external-profile-title">关联至现有账户</h1>
+      <h1 class="auth-task-title">关联至现有账户</h1>
+      <div class="account-link-summary auth-data-well">
+        <div class="account-link-provider">
+          <img class="provider-icon--${escapeHtml(pending.provider.id)}" src="${escapeHtml(pending.provider.icon)}" alt="" width="24" height="24">
+          <span>${escapeHtml(pending.provider.name)}</span>
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-5-5 5 5-5 5"/></svg>
+          <span>SEKAI Pass</span>
+        </div>
+        <p class="verification-address">${escapeHtml(pending.profile.email || '')}</p>
+        <p id="link-current-account" class="account-link-current" role="status" hidden></p>
+      </div>
       <p class="verification-copy">此电子邮箱地址已关联至一个 SEKAI Pass 账户。请登录您原有的账户，并确认与 ${escapeHtml(pending.provider.name)} 的关联，之后，您即可直接通过该平台登录。</p>
-      <p class="verification-address">${escapeHtml(pending.profile.email || '')}</p>
-      <p id="link-current-account" class="verification-copy" role="status"></p>
-      <button type="button" id="link-existing-account">登录原有账户</button>
-      <p class="link"><a href="/login" id="link-switch-account" hidden>切换账户</a></p>`;
+      <div class="verification-actions"><button type="button" id="link-existing-account">登录原有账户</button></div>
+      <footer class="auth-task-footer"><a href="/login" id="link-switch-account" class="btn-link" hidden>切换账户</a></footer>`;
     const action = document.getElementById('link-existing-account');
     const returnPath = '/external/complete?ticket=' + encodeURIComponent(ticket);
     const loginPath = '/login?redirect=' + encodeURIComponent(returnPath);
@@ -73,6 +81,7 @@ export async function renderExternalComplete(app, api, navigate) {
           return;
         }
         document.getElementById('link-current-account').textContent = `当前账户：${user.username} · ${user.email}`;
+        document.getElementById('link-current-account').hidden = false;
         signedIn = true;
         action.textContent = '确认关联并继续';
         document.getElementById('link-switch-account').hidden = false;

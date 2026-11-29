@@ -24,36 +24,52 @@ export async function renderVerifyEmail(app, api, navigate) {
   } catch { sessionStorage.removeItem('sekai_email_verification'); }
 
   app.innerHTML = `
-    <div class="container">
-      <div class="logo"><img src="/logo.svg" alt="SEKAI Pass" width="300"></div>
-      <h1 class="external-profile-title">验证您的电子邮箱地址</h1>
+    <main class="container auth-task verification-container" aria-labelledby="verification-title">
+      <div class="logo"><img src="/logo.svg" alt="SEKAI Pass" width="200"></div>
+      <h1 id="verification-title" class="auth-task-title">验证您的电子邮箱地址</h1>
+      <div id="verification-account" class="verification-account auth-data-well" hidden>
+        <span class="verification-account-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg>
+        </span>
+        <div class="verification-account-details"><span id="email-username"></span><span id="email-address"></span></div>
+      </div>
       <div id="error-message" class="error" role="alert" style="display: none;"></div>
-      <p id="email-status" class="verification-copy" role="status" aria-live="polite">正在获取账户信息……</p>
-      <p id="email-address" class="verification-address"></p>
-      <div class="verification-actions">
-        <button id="verify-email-confirm" type="button" hidden>确认验证此电子邮箱地址</button>
-        <button id="verify-email-send" type="button" hidden>发送验证邮件</button>
-        <button id="verify-email-inbound" class="btn-secondary" type="button" hidden>未收到邮件？通过发送邮件进行验证</button>
-        <button id="verify-email-login" type="button" hidden>登录原有账户</button>
-        <button id="verify-email-switch" class="btn-secondary" type="button" hidden>切换账户</button>
-        <button id="verify-email-continue" class="btn-secondary" type="button" hidden>继续</button>
+      <div id="verification-outbound">
+        <p id="email-status" class="verification-copy" role="status" aria-live="polite">正在获取账户信息……</p>
+        <div class="verification-actions">
+          <button id="verify-email-confirm" type="button" hidden>确认验证此电子邮箱地址</button>
+          <button id="verify-email-send" type="button" hidden>发送验证邮件</button>
+          <button id="verify-email-login" type="button" hidden>登录原有账户</button>
+          <button id="verify-email-continue" type="button" hidden>继续</button>
+        </div>
       </div>
       <section id="inbound-panel" class="inbound-verification" aria-labelledby="inbound-title" hidden>
         <h2 id="inbound-title" tabindex="-1">通过发送邮件进行验证</h2>
         <p class="verification-copy">请使用 <strong id="inbound-sender"></strong> 发送一封新邮件。请勿回复或转发此邮件，请确保邮件主题与所提供的内容完全一致，且无需添加任何附件。</p>
-        <label for="inbound-recipient">收件人</label>
-        <div class="inbound-field"><input id="inbound-recipient" readonly spellcheck="false"><button id="inbound-copy-recipient" class="btn-secondary" type="button">复制收件人</button></div>
-        <label for="inbound-subject">邮件主题</label>
-        <div class="inbound-field"><textarea id="inbound-subject" rows="3" readonly spellcheck="false"></textarea><button id="inbound-copy-subject" class="btn-secondary" type="button">复制主题</button></div>
-        <p id="inbound-expiry" class="verification-copy"></p>
-        <p id="inbound-status" class="verification-copy" role="status" aria-live="polite"></p>
+        <div class="inbound-fields">
+          <div class="inbound-field">
+            <div class="inbound-field-head"><label for="inbound-recipient">收件人</label><button id="inbound-copy-recipient" class="btn-link" type="button">复制收件人</button></div>
+            <input id="inbound-recipient" readonly spellcheck="false">
+          </div>
+          <div class="inbound-field">
+            <div class="inbound-field-head"><label for="inbound-subject">邮件主题</label><button id="inbound-copy-subject" class="btn-link" type="button">复制主题</button></div>
+            <textarea id="inbound-subject" rows="3" readonly spellcheck="false"></textarea>
+          </div>
+        </div>
+        <p id="inbound-expiry" class="verification-hint"></p>
+        <p id="inbound-status" class="verification-notice" role="status" aria-live="polite"></p>
         <div class="verification-actions">
           <a id="inbound-compose" class="inbound-compose">打开邮件应用</a>
           <button id="inbound-check" class="btn-secondary" type="button">我已发送邮件</button>
           <button id="inbound-confirm" type="button" hidden>确认完成验证</button>
         </div>
       </section>
-    </div>`;
+      <div class="verification-methods">
+        <button id="verify-email-inbound" class="btn-link" type="button" hidden>未收到邮件？通过发送邮件进行验证</button>
+        <button id="verify-email-outbound" class="btn-link" type="button" hidden>返回接收验证邮件</button>
+      </div>
+      <footer class="auth-task-footer"><button id="verify-email-switch" class="btn-link" type="button" hidden>切换账户</button></footer>
+    </main>`;
   const status = document.getElementById('email-status');
   const confirm = document.getElementById('verify-email-confirm');
   const send = document.getElementById('verify-email-send');
@@ -62,7 +78,9 @@ export async function renderVerifyEmail(app, api, navigate) {
   const next = document.getElementById('verify-email-continue');
   const inbound = document.getElementById('verify-email-inbound');
   const panel = document.getElementById('inbound-panel');
-  inbound.after(panel);
+  const outboundPanel = document.getElementById('verification-outbound');
+  const backToOutbound = document.getElementById('verify-email-outbound');
+  const accountCard = document.getElementById('verification-account');
   const receiptStatus = document.getElementById('inbound-status');
   const receiptConfirm = document.getElementById('inbound-confirm');
   const check = document.getElementById('inbound-check');
@@ -71,10 +89,28 @@ export async function renderVerifyEmail(app, api, navigate) {
   let currentUser, challenge, checking = false, completed = false;
   const storageKey = 'sekai_inbound_email_verification';
   function forgetChallenge() { try { sessionStorage.removeItem(storageKey); } catch {} }
+  function showMethod(inboundMode) {
+    panel.hidden = !inboundMode;
+    outboundPanel.hidden = inboundMode;
+    backToOutbound.hidden = !inboundMode;
+    inbound.textContent = inboundMode ? '重新生成电子邮件验证' : '未收到邮件？通过发送邮件进行验证';
+    inbound.dataset.originalText = inbound.textContent;
+  }
+  backToOutbound.addEventListener('click', () => {
+    showMethod(false);
+    (verificationToken ? confirm : send).focus();
+  });
+  function markVerified() {
+    accountCard.dataset.verified = 'true';
+    accountCard.querySelector('svg').innerHTML = '<path d="m5 12 4 4L19 6"/>';
+    status.classList.add('verification-notice');
+    status.dataset.state = 'success';
+  }
   function finish() {
     completed = true; forgetChallenge();
     sessionStorage.removeItem('sekai_email_verification');
     status.textContent = '电子邮箱验证成功。';
+    showMethod(false); markVerified();
     confirm.hidden = true; send.hidden = true; inbound.hidden = true; panel.hidden = true;
     next.textContent = '继续'; next.hidden = false; next.focus();
   }
@@ -96,10 +132,13 @@ export async function renderVerifyEmail(app, api, navigate) {
   try {
     const user = await api.get('/auth/me', { headers: api.getAuthHeaders() });
     currentUser = user;
-    document.getElementById('email-address').textContent = `${user.username} · ${user.email}`;
+    document.getElementById('email-username').textContent = user.username;
+    document.getElementById('email-address').textContent = user.email;
+    accountCard.hidden = false;
     switchAccount.hidden = false;
     if (user.email_verified) {
       status.textContent = '此账户的电子邮箱地址已完成验证。';
+      markVerified();
       sessionStorage.removeItem('sekai_email_verification');
       forgetChallenge();
       next.textContent = '继续';
@@ -147,23 +186,25 @@ export async function renderVerifyEmail(app, api, navigate) {
     compose.href = `mailto:${encodeURIComponent(value.recipient)}?subject=${encodeURIComponent(value.subject)}&body=${encodeURIComponent(value.body)}`;
     compose.hidden = false; check.hidden = false; receiptConfirm.hidden = true;
     receiptStatus.textContent = '正在等待接收您的电子邮件……发送后，您可以保持此页面开启，系统会自动为您检测。';
-    inbound.textContent = '重新生成电子邮件验证';
-    inbound.dataset.originalText = inbound.textContent;
-    panel.hidden = false;
+    receiptStatus.dataset.state = 'pending';
+    showMethod(true);
     if (focus) document.getElementById('inbound-title').focus();
   }
   function updateReceipt(result) {
     if (result.state === 'verified') { finish(); return; }
-    if (!result.available) { inbound.hidden = true; panel.hidden = true; return; }
+    if (!result.available) { inbound.hidden = true; showMethod(false); return; }
     if (!challenge) return;
     if (result.state === 'expired' || result.state === 'none' || result.expires_at !== challenge.expires_at) {
       receiptStatus.textContent = '此验证请求已过期或已被新的请求取代。请点击“重新生成电子邮件验证”，然后发送一封新邮件。';
+      receiptStatus.dataset.state = 'warning';
       receiptConfirm.hidden = true; compose.hidden = true; check.hidden = true; forgetChallenge(); challenge = null;
     } else if (result.state === 'received') {
       receiptStatus.textContent = '我们已收到并验证了您的电子邮件。请继续。';
+      receiptStatus.dataset.state = 'success';
       receiptConfirm.hidden = false; compose.hidden = true; check.hidden = true;
     } else {
       receiptStatus.textContent = '尚未收到符合要求的电子邮件。邮件送达可能需要几分钟时间，请确保发件人邮箱地址及邮件主题准确无误。';
+      receiptStatus.dataset.state = 'pending';
     }
   }
   async function checkReceipt(manual = false) {
@@ -172,9 +213,13 @@ export async function renderVerifyEmail(app, api, navigate) {
     if (manual) setLoading(check, true);
     try {
       const result = await api.get('/auth/email/inbound', { headers: api.getAuthHeaders() });
-      if (panel.isConnected) updateReceipt(result);
+      if (panel.isConnected) {
+        updateReceipt(result);
+        if (manual && result.state === 'received') receiptConfirm.focus();
+      }
     } catch (error) {
       receiptStatus.textContent = error.status === 401 ? '您的登录会话已过期。请重新登录以启动验证流程。' : '目前无法检测新邮件。请稍后点击“我已发送邮件”重试。';
+      receiptStatus.dataset.state = 'warning';
       if (error.status === 401) { challenge = null; receiptConfirm.hidden = true; }
     } finally { checking = false; if (manual) setLoading(check, false); }
   }
@@ -186,6 +231,12 @@ export async function renderVerifyEmail(app, api, navigate) {
     }, 10000);
   }
   inbound.addEventListener('click', async () => {
+    if (challenge && panel.hidden) {
+      showMethod(true);
+      document.getElementById('inbound-title').focus();
+      await checkReceipt();
+      return;
+    }
     setLoading(inbound, true);
     try {
       const result = await api.post('/auth/email/inbound/start', {}, { headers: api.getAuthHeaders() });
@@ -215,6 +266,7 @@ export async function renderVerifyEmail(app, api, navigate) {
   try {
     const result = await api.get('/auth/email/inbound', { headers: api.getAuthHeaders() });
     if (!panel.isConnected) return;
+    if (completed) return;
     inbound.hidden = !result.available;
     let saved;
     try { saved = JSON.parse(sessionStorage.getItem(storageKey) || 'null'); } catch {}

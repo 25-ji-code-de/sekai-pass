@@ -896,7 +896,7 @@ button:disabled {
   letter-spacing: 0;
 }
 
-.external-auth-divider::after {
+.form-divider.external-auth-divider::after {
   content: 'SIGN-IN METHODS';
 }
 
@@ -1270,6 +1270,7 @@ input[type="url"]:valid:not(:placeholder-shown) {
 
 
 .settings-container {
+  width: min(90vw, 500px);
   max-width: 500px;
 }
 
@@ -1844,20 +1845,227 @@ input[type="url"]:valid:not(:placeholder-shown) {
     flex: 1 1 auto;
   }
 }
-/* Account email verification follows the existing auth layout and tokens. */
-.verification-actions { display: grid; gap: 12px; margin-top: 24px; }
-.verification-address { overflow-wrap: anywhere; }
-.verification-copy { line-height: 1.6; margin-bottom: 12px; }
-.verification-actions [hidden] { display: none; }
-.inbound-verification { margin-top: 28px; padding-top: 24px; border-top: var(--sekai-hairline-divider); text-align: left; }
-.inbound-verification[hidden], .inbound-verification [hidden] { display: none; }
-.inbound-verification h2 { margin-bottom: 16px; font-size: 20px; }
-.inbound-verification label { display: block; margin: 16px 0 8px; font-weight: 600; }
-.inbound-field { display: grid; gap: 8px; }
-.inbound-field :is(input, textarea) { box-sizing: border-box; width: 100%; min-width: 0; margin: 0; font-size: 14px; line-height: 1.6; }
-.inbound-field textarea { resize: vertical; overflow-wrap: anywhere; }
-.inbound-field button { min-height: 44px; }
-.inbound-verification .verification-copy { margin-top: 16px; overflow-wrap: anywhere; }
-.inbound-compose { display: block; padding: 12px 24px; border-radius: var(--sekai-radius-control); background: rgb(var(--sekai-accent)); color: rgb(var(--sekai-fg-on-accent)); text-align: center; text-decoration: none; font-weight: 600; line-height: 1.5; }
+/* Verification and account linking use the existing auth panel and contract.
+   Read-only account/recipient data share an inset well; only the next action
+   uses an accent fill. Keep this scoped so ordinary login forms are unchanged. */
+.container.auth-task {
+  width: min(calc(100vw - 32px), 480px);
+  margin-block: var(--sekai-space-2xl);
+  padding: var(--sekai-space-3xl);
+  /* index.html already loads Noto Sans SC; include it for Chinese auth copy. */
+  font-family: 'Inter', 'Noto Sans SC', var(--sekai-font-sans);
+}
+
+.auth-task [hidden],
+.settings-email [hidden] { display: none; }
+
+.auth-task .logo { margin-bottom: var(--sekai-space-2xl); }
+.auth-task .logo img { width: 200px; }
+.auth-task-title {
+  margin: 0 0 var(--sekai-space-2xl);
+  font-size: var(--sekai-text-2xl);
+  font-weight: var(--sekai-weight-semibold);
+  line-height: var(--sekai-leading-tight);
+  letter-spacing: var(--sekai-tracking-tight);
+  text-align: center;
+  text-wrap: balance;
+}
+
+.auth-task button {
+  margin: 0;
+  min-height: 44px;
+  font-family: inherit;
+  line-height: var(--sekai-leading);
+  transition: background var(--sekai-dur), color var(--sekai-dur), border-color var(--sekai-dur);
+}
+.auth-task .btn-secondary {
+  color: color-mix(in srgb, rgb(var(--sekai-fg)) 80%, rgb(var(--sekai-fg-muted)));
+}
+.auth-task .btn-link {
+  font-size: var(--sekai-text-sm);
+  font-weight: var(--sekai-weight-medium);
+  text-decoration: none;
+  letter-spacing: var(--sekai-tracking-none);
+}
+.auth-task button:hover { transform: none; }
+.auth-task button:disabled { box-shadow: none; transform: none; }
+.auth-task button:focus-visible,
+.auth-task a:focus-visible,
+.auth-task input:focus-visible,
+.auth-task textarea:focus-visible {
+  outline: 2px solid rgb(var(--sekai-accent));
+  outline-offset: 3px;
+}
+.auth-task .error {
+  font-family: inherit;
+  line-height: var(--sekai-leading-relaxed);
+  overflow-wrap: anywhere;
+}
+
+.auth-data-well {
+  margin-bottom: var(--sekai-space-2xl);
+  padding: var(--sekai-space-lg);
+  background: rgb(var(--sekai-surface-sunken));
+  border: var(--sekai-hairline);
+  border-radius: var(--sekai-radius-control);
+  box-shadow: var(--sekai-elev-inset);
+}
+.verification-account { display: flex; gap: var(--sekai-space-md); align-items: center; }
+.verification-account-icon { display: flex; flex: none; color: rgb(var(--sekai-accent)); }
+.verification-account[data-verified="true"] .verification-account-icon { color: rgb(var(--sekai-success)); }
+.verification-account-details { display: grid; gap: var(--sekai-space-2xs); min-width: 0; }
+#email-username { font-size: var(--sekai-text-md); font-weight: var(--sekai-weight-semibold); overflow-wrap: anywhere; }
+#email-address, .verification-address {
+  font-family: var(--sekai-font-mono);
+  font-size: var(--sekai-text-sm);
+  line-height: var(--sekai-leading-relaxed);
+  overflow-wrap: anywhere;
+  color: color-mix(in srgb, rgb(var(--sekai-fg)) 70%, rgb(var(--sekai-fg-muted)));
+}
+.verification-copy {
+  font-size: var(--sekai-text-md);
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+  color: color-mix(in srgb, rgb(var(--sekai-fg)) 80%, rgb(var(--sekai-fg-muted)));
+}
+.verification-copy strong { color: rgb(var(--sekai-fg)); font-weight: var(--sekai-weight-medium); }
+.verification-actions { display: grid; gap: var(--sekai-space-md); margin-top: var(--sekai-space-2xl); }
+.verification-methods { display: flex; justify-content: center; flex-wrap: wrap; gap: 0 var(--sekai-space-sm); margin-top: var(--sekai-space-md); }
+.verification-methods:not(:has(> :not([hidden]))) { display: none; }
+.auth-task-footer {
+  margin-top: var(--sekai-space-lg);
+  padding-top: var(--sekai-space-sm);
+  border-top: var(--sekai-hairline-divider);
+  display: flex;
+  justify-content: center;
+}
+.auth-task-footer:has(> [hidden]:only-child) { display: none; }
+.auth-task-footer .btn-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  color: color-mix(in srgb, rgb(var(--sekai-fg)) 55%, rgb(var(--sekai-fg-muted)));
+}
+.auth-task-footer .btn-link:hover { color: rgb(var(--sekai-accent)); }
+
+.inbound-verification h2 {
+  margin-bottom: var(--sekai-space-sm);
+  font-size: var(--sekai-text-lg);
+  font-weight: var(--sekai-weight-semibold);
+  line-height: var(--sekai-leading);
+}
+.inbound-verification .verification-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+#inbound-confirm { grid-column: 1 / -1; }
+.inbound-fields {
+  margin-top: var(--sekai-space-lg);
+  background: rgb(var(--sekai-surface-sunken));
+  border: var(--sekai-hairline);
+  border-radius: var(--sekai-radius-control);
+  box-shadow: var(--sekai-elev-inset);
+}
+.inbound-field { padding: 0 var(--sekai-space-lg) var(--sekai-space-md); min-width: 0; }
+.inbound-field + .inbound-field { border-top: var(--sekai-hairline-divider); }
+.inbound-field-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sekai-space-sm); }
+.inbound-field-head label {
+  margin: 0;
+  color: color-mix(in srgb, rgb(var(--sekai-fg)) 50%, rgb(var(--sekai-fg-muted)));
+}
+.inbound-field-head button { padding-inline: var(--sekai-space-sm); margin-right: calc(-1 * var(--sekai-space-sm)); }
+.inbound-field :is(input, textarea) {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  padding: var(--sekai-space-2xs) 0;
+  margin: 0;
+  border: 0;
+  border-radius: var(--sekai-radius-control);
+  background: transparent;
+  font-family: var(--sekai-font-mono);
+  font-size: var(--sekai-text-sm);
+  line-height: var(--sekai-leading-relaxed);
+  color: rgb(var(--sekai-fg));
+}
+.inbound-field textarea { resize: none; overflow-wrap: anywhere; }
+.verification-hint {
+  margin-top: var(--sekai-space-md);
+  font-size: var(--sekai-text-label);
+  line-height: var(--sekai-leading-relaxed);
+  color: color-mix(in srgb, rgb(var(--sekai-fg)) 50%, rgb(var(--sekai-fg-muted)));
+}
+.verification-notice {
+  margin-top: var(--sekai-space-lg);
+  padding: var(--sekai-space-md) var(--sekai-space-lg);
+  border-left: 2px solid rgb(var(--sekai-accent));
+  background: rgb(var(--sekai-accent) / 0.05);
+  color: color-mix(in srgb, rgb(var(--sekai-fg)) 80%, rgb(var(--sekai-fg-muted)));
+  font-size: var(--sekai-text-sm);
+  line-height: var(--sekai-leading-relaxed);
+  overflow-wrap: anywhere;
+}
+.verification-notice[data-state="success"] {
+  border-color: rgb(var(--sekai-success));
+  background: rgb(var(--sekai-success) / 0.05);
+  color: rgb(var(--sekai-success));
+}
+.verification-notice[data-state="warning"] { border-color: rgb(var(--sekai-warning)); }
+.inbound-compose {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 48px;
+  padding: var(--sekai-space-md) var(--sekai-space-lg);
+  border-radius: var(--sekai-radius-control);
+  background: rgb(var(--sekai-accent-fill));
+  color: rgb(var(--sekai-fg-on-accent));
+  text-align: center;
+  text-decoration: none;
+  font-size: var(--sekai-text-md);
+  font-weight: var(--sekai-control-weight);
+  letter-spacing: var(--sekai-control-tracking);
+  transition: background var(--sekai-dur);
+}
 .inbound-compose:hover { background: rgb(var(--sekai-accent-hover)); color: rgb(var(--sekai-fg-on-accent)); }
-.inbound-compose:focus-visible { outline: 2px solid rgb(var(--sekai-accent)); outline-offset: 3px; }
+
+.account-link-provider { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sekai-space-md); font-size: var(--sekai-text-md); }
+.account-link-provider svg { color: rgb(var(--sekai-accent)); flex: none; }
+.account-link-summary .verification-address { margin-top: var(--sekai-space-md); }
+.account-link-current {
+  margin-top: var(--sekai-space-md);
+  padding-top: var(--sekai-space-md);
+  border-top: var(--sekai-hairline-divider);
+  color: color-mix(in srgb, rgb(var(--sekai-fg)) 65%, rgb(var(--sekai-fg-muted)));
+  font-size: var(--sekai-text-sm);
+  line-height: var(--sekai-leading-relaxed);
+  overflow-wrap: anywhere;
+}
+
+.settings-container .profile-meta { min-width: 0; }
+.settings-container .meta-row .label { flex-shrink: 0; }
+.settings-container .meta-row .value { min-width: 0; overflow-wrap: anywhere; }
+.settings-email { display: flex; flex-direction: column; align-items: flex-start; gap: var(--sekai-space-sm); }
+.settings-email-address {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sekai-space-xs);
+  max-width: 100%;
+  min-width: 0;
+}
+#disp-email { min-width: 0; overflow-wrap: anywhere; }
+.email-verification-status {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  color: rgb(var(--sekai-warning));
+}
+.email-verification-status[data-verified="true"] { color: rgb(var(--sekai-success)); }
+.settings-email .btn-link { padding: 0; text-decoration: none; }
+
+@media (max-width: 480px) {
+  .container.auth-task { padding: var(--sekai-space-2xl); margin-block: var(--sekai-space-lg); }
+  .settings-email { align-items: center; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .auth-task :is(button, a, input, textarea) { transition: none; }
+}

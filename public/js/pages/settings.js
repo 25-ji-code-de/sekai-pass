@@ -29,8 +29,6 @@ export async function renderSettings(app, api, navigate) {
 
       <div id="error-message" class="error" style="display: none;"></div>
       <div id="success-message" class="success" style="display: none;"></div>
-      <p id="email-verification-status" role="status"></p>
-      <p><a href="/verify-email" id="verify-email-link" class="btn-link" hidden>验证电子邮箱地址</a></p>
 
       <div class="settings-profile-section">
         <div class="avatar-preview" id="avatar-preview-box">
@@ -41,7 +39,14 @@ export async function renderSettings(app, api, navigate) {
               <span class="label">IDENTITY:</span> <span class="value" id="disp-username">LOADING...</span>
            </div>
            <div class="meta-row">
-              <span class="label">EMAIL:</span> <span class="value" id="disp-email">...</span>
+              <span class="label">EMAIL:</span>
+              <div class="value settings-email">
+                <span class="settings-email-address">
+                  <span id="disp-email">...</span>
+                  <span id="email-verification-status" class="email-verification-status" role="img" hidden></span>
+                </span>
+                <a href="/verify-email" id="verify-email-link" class="btn-link" hidden>验证电子邮箱地址</a>
+              </div>
            </div>
            <div class="meta-row">
               <span class="label">STATUS:</span> <span class="value" style="color: rgb(var(--success-color));">ACTIVE</span>
@@ -376,7 +381,13 @@ export async function renderSettings(app, api, navigate) {
       headers: api.getAuthHeaders()
     });
     currentUser = user;
-    document.getElementById('email-verification-status').textContent = user.email_verified ? '电子邮箱已验证' : '电子邮箱尚未验证';
+    const emailStatus = document.getElementById('email-verification-status');
+    const emailStatusLabel = user.email_verified ? '电子邮箱已验证' : '电子邮箱尚未验证';
+    emailStatus.title = emailStatusLabel;
+    emailStatus.setAttribute('aria-label', emailStatusLabel);
+    emailStatus.dataset.verified = String(user.email_verified);
+    emailStatus.innerHTML = `<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/>${user.email_verified ? '<path d="m8 12 2.5 2.5L16 9"/>' : '<path d="M12 7v6m0 4h.01"/>'}</svg>`;
+    emailStatus.hidden = false;
     document.getElementById('verify-email-link').hidden = user.email_verified;
     document.getElementById('verify-email-link').addEventListener('click', (event) => {
       event.preventDefault(); navigate('/verify-email');

@@ -21,6 +21,8 @@ compatibility_flags = ["nodejs_compat"]
 ENVIRONMENT = "production"
 PUBLIC_ORIGIN = "https://id.nightcord.de5.net"
 EMAIL_FROM = "pass@sekai.cc.cd"
+# Set only after routing this exact address to the Worker and applying migration 005.
+EMAIL_VERIFY_INBOX = ""
 TURNSTILE_SITE_KEY = "${TURNSTILE_SITE_KEY}"
 HCAPTCHA_SITE_KEY = "${HCAPTCHA_SITE_KEY}"
 GOOGLE_CLIENT_ID = "${GOOGLE_CLIENT_ID}"

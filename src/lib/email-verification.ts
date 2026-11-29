@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomOAuthValue } from './external-auth.ts';
 import { sendVerificationEmail } from './mailjet.ts';
+import { verificationEmailContent } from './verification-email-template.ts';
 
-export type EmailBindings = Pick<Env, 'EMAIL_FROM' | 'PUBLIC_ORIGIN'> & { MAILJET_API_KEY?: string; MAILJET_SECRET_KEY?: string };
+export type EmailBindings = Pick<Env, 'EMAIL_FROM' | 'PUBLIC_ORIGIN'> & { MAILJET_API_KEY?: string; MAILJET_SECRET_KEY?: string; EMAIL_VERIFY_INBOX?: string };
 type EmailEnv = Partial<EmailBindings> & { DB: D1Database };
 export const EMAIL_VERIFICATION_TTL = 30 * 60 * 1000;
 
@@ -35,7 +36,7 @@ export async function hashAuthValue(value: string): Promise<string> {
 
 type RateReservation = { key: string; resetAt: number };
 
-async function rateLimit(db: D1Database, key: string, max: number, windowMs: number, now: number): Promise<RateReservation> {
+export async function rateLimit(db: D1Database, key: string, max: number, windowMs: number, now: number): Promise<RateReservation> {
   const result = await db.prepare(`INSERT INTO auth_rate_limits (key, count, reset_at)
     VALUES (?, 1, ?) ON CONFLICT(key) DO UPDATE SET
     count = CASE WHEN reset_at <= ? THEN 1 ELSE count + 1 END,
@@ -51,7 +52,7 @@ async function rateLimit(db: D1Database, key: string, max: number, windowMs: num
   return { key, resetAt: result.reset_at };
 }
 
-function refundReservations(db: D1Database, reservations: RateReservation[]) {
+export function refundReservations(db: D1Database, reservations: RateReservation[]) {
   return reservations.flatMap(({ key, resetAt }) => [
     db.prepare('UPDATE auth_rate_limits SET count = MAX(0, count - 1) WHERE key = ? AND reset_at = ?')
       .bind(key, resetAt),
@@ -106,8 +107,7 @@ export async function requestEmailVerification(env: EmailEnv, userId: string, ip
   const tokenHash = await hashAuthValue(token);
   let previous: { email: string; token_hash: string; expires_at: number } | null = null;
   // Fragments never reach HTTP logs or referrers. GET never verifies an address.
-  const link = `${origin.origin}/verify-email#token=${token}`;
-  const text = `请在登录 SEKAI Pass 原账号的浏览器中打开以下链接，并点击确认验证：\n\n${link}\n\n链接在 30 分钟内有效。若非本人操作，请忽略此邮件。`;
+  const content = verificationEmailContent(origin.origin, token);
   try {
     reservations.push(await rateLimit(env.DB, `verify:minute:${userId}`, 1, 60_000, now));
     reservations.push(await rateLimit(env.DB, `verify:hour:${userId}`, 5, 3_600_000, now));
@@ -121,7 +121,7 @@ export async function requestEmailVerification(env: EmailEnv, userId: string, ip
     try {
       await sendVerificationEmail(env.MAILJET_API_KEY, env.MAILJET_SECRET_KEY, {
         from: { name: 'SEKAI Pass', email: normalizeEmail(env.EMAIL_FROM)! }, to: email,
-        subject: '验证你的 SEKAI Pass 邮箱', text,
+        subject: '验证你的 SEKAI Pass 邮箱', ...content,
       });
     } catch (error) { throw deliveryError(error); }
   } catch (error) {

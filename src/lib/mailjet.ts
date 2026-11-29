@@ -5,6 +5,7 @@ export type VerificationEmail = {
   to: string;
   subject: string;
   text: string;
+  html?: string;
 };
 
 class EmailSendError extends Error {
@@ -52,6 +53,7 @@ export async function sendVerificationEmail(apiKey: string, secretKey: string, m
           To: [{ Email: message.to }],
           Subject: message.subject,
           TextPart: message.text,
+          ...(message.html ? { HTMLPart: message.html } : {}),
           TrackClicks: 'disabled',
           TrackOpens: 'disabled',
           CustomID: crypto.randomUUID(),

@@ -11,6 +11,7 @@ import { readAuthTicket, saveAuthTicket, ticketCookieName } from '../src/lib/aut
 import { buildIDTokenClaims } from '../src/lib/id-token.ts';
 import { createChallengeState } from '../src/lib/pow.ts';
 import { sendVerificationEmail, type VerificationEmail } from '../src/lib/mailjet.ts';
+import { verificationEmailContent } from '../src/lib/verification-email-template.ts';
 
 const origin = 'https://pass.example';
 function setup(t: TestContext) {
@@ -119,6 +120,8 @@ test('email verification uses stored proof, current account and a single-use tok
   assert.equal(payload.Messages.length, 1);
   assert.deepEqual(payload.Messages[0].To, [{ Email: 'alice@example.com' }]);
   assert.equal(payload.Messages[0].TextPart, mails[0].text);
+  assert.ok(payload.Messages[0].HTMLPart.includes('验证邮箱</a>'));
+  assert.ok(payload.Messages[0].HTMLPart.includes(`/verify-email#token=${secret}`));
   assert.equal(payload.Messages[0].TrackClicks, 'disabled');
   assert.equal(payload.Messages[0].TrackOpens, 'disabled');
   assert.notEqual(payload.SandboxMode, true);
@@ -137,6 +140,178 @@ test('email verification uses stored proof, current account and a single-use tok
   assert.equal(buildIDTokenClaims(user, 'client', origin, null, Date.now(), 'openid').email_verified, undefined);
   assert.equal((await (await request('/api/auth/email/send', {})).json()).verified, true);
   assert.equal(mails.length, 1);
+});
+
+const inbox = 'verify@sekai.cc.cd';
+const trustedAuth = 'mx.cloudflare.net; dkim=pass header.d=example.com header.s=mail header.b=abcdefgh; spf=pass smtp.mailfrom=alice@example.com; dmarc=pass header.from=example.com';
+function inboundFixture(subject: string, options: { auth?: string; from?: string; envelopeFrom?: string;
+  extra?: string[]; signature?: string; size?: number; to?: string; rawSubject?: string } = {}) {
+  const from = options.from ?? 'alice@example.com';
+  const raw = [
+    `From: Alice <${from}>`, `To: ${options.to ?? inbox}`, `Subject: ${options.rawSubject ?? subject}`,
+    `DKIM-Signature: ${options.signature ?? 'v=1; a=rsa-sha256; d=example.com; s=mail; h=from:to:subject; b=abcdefgh12345678; bh=test'}`,
+    ...(options.extra ?? []), 'Content-Type: text/plain; charset=utf-8', '', 'I requested this verification.',
+  ].join('\r\n');
+  let rejected = false;
+  const message = {
+    from: options.envelopeFrom ?? from, to: inbox, raw: new Response(raw).body,
+    rawSize: options.size ?? new TextEncoder().encode(raw).byteLength,
+    headers: new Headers({ 'Authentication-Results': options.auth ?? trustedAuth }),
+    setReject() { rejected = true; },
+    async forward() { throw new Error('Must not forward verification mail'); },
+    async reply() { throw new Error('Must not reply to verification mail'); },
+  } as unknown as ForwardableEmailMessage;
+  return { message, rejected: () => rejected };
+}
+
+test('inbound verification needs authenticated receipt and confirmation in the originating session', async t => {
+  const { request, env, sqlite } = setup(t);
+  env.EMAIL_VERIFY_INBOX = inbox;
+  assert.equal((await request('/api/auth/email/inbound/start', {}, null)).status, 401);
+  const response = await request('/api/auth/email/inbound/start', {});
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  const challenge = await response.json();
+  const row = sqlite.prepare('SELECT * FROM inbound_email_verifications').get()!;
+  assert.equal(row.token_hash, await hashAuthValue(challenge.token));
+  assert.equal(row.session_hash, await hashAuthValue('alice-session'));
+  assert.ok(!JSON.stringify(row).includes(challenge.token));
+  assert.equal((await request('/api/auth/email/inbound/confirm', { token: challenge.token })).status, 400);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM inbound_email_verifications').get()!.n, 1);
+  const fixture = inboundFixture(challenge.subject);
+  await worker.email(fixture.message, env);
+  assert.equal(fixture.rejected(), false);
+  assert.equal(sqlite.prepare("SELECT email_verified FROM users WHERE id = 'alice'").get()!.email_verified, 0, 'receipt alone must not verify');
+  assert.equal((await (await request('/api/auth/email/inbound')).json()).state, 'received');
+  assert.equal((await (await request('/api/auth/email/inbound', undefined, 'bob')).json()).state, 'none');
+  assert.equal((await request('/api/auth/email/inbound/confirm', { token: challenge.token }, 'bob')).status, 400);
+  sqlite.prepare('UPDATE sessions SET id = ? WHERE id = ?').run('other-session', 'alice-session');
+  const other = await worker.fetch(new Request(origin + '/api/auth/email/inbound/confirm', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer other-session' },
+    body: JSON.stringify({ token: challenge.token }),
+  }), env);
+  assert.equal(other.status, 400, 'same user in a different session cannot confirm');
+  sqlite.prepare('UPDATE sessions SET id = ? WHERE id = ?').run('alice-session', 'other-session');
+  assert.equal((await request('/api/auth/email/inbound/confirm', { token: challenge.token })).status, 200);
+  assert.equal((await (await request('/api/auth/me')).json()).email_verified, true);
+  assert.equal((await request('/api/auth/email/inbound/confirm', { token: challenge.token })).status, 400);
+  assert.equal((await (await request('/api/auth/email/inbound')).json()).state, 'verified');
+  const replay = inboundFixture(challenge.subject);
+  await worker.email(replay.message, env);
+  assert.equal(replay.rejected(), true);
+});
+
+for (const [name, options] of Object.entries({
+  'SPF-only authentication': { auth: 'mx.cloudflare.net; spf=pass; dmarc=pass header.from=example.com' },
+  'DMARC failure': { auth: trustedAuth.replace('dmarc=pass', 'dmarc=fail') },
+  'untrusted authentication service': { auth: trustedAuth.replace('mx.cloudflare.net', 'attacker.example') },
+  'forged second authentication result': { auth: 'mx.cloudflare.net; dkim=fail; dmarc=fail, ' + trustedAuth },
+  'pass embedded in comment': { auth: 'mx.cloudflare.net (pretend; dkim=pass header.d=example.com header.s=mail header.b=abcdefgh; dmarc=pass header.from=example.com); dmarc=fail' },
+  'pass embedded in quoted reason': { auth: 'mx.cloudflare.net; dkim=fail reason="bad; dkim=pass header.d=example.com header.s=mail header.b=abcdefgh"; dmarc=fail reason="bad; dmarc=pass header.from=example.com"' },
+  'ambiguous DMARC verdict': { auth: trustedAuth + '; dmarc=fail header.from=example.com' },
+  'wrong DKIM signer': { auth: trustedAuth.replace('header.d=example.com', 'header.d=attacker.example') },
+  'wrong DKIM signature reference': { auth: trustedAuth.replace('header.b=abcdefgh', 'header.b=zzzzzzzz') },
+  'wrong DKIM selector': { auth: trustedAuth.replace('header.s=mail', 'header.s=unverified') },
+  'wrong authenticated From domain': { auth: trustedAuth.replace('header.from=example.com', 'header.from=other.example') },
+  'unsigned subject': { signature: 'v=1; d=example.com; s=mail; h=from:to; b=abcdefgh12345678' },
+  'unsigned recipient': { signature: 'v=1; d=example.com; s=mail; h=from:subject; b=abcdefgh12345678' },
+  'duplicate DKIM tags': { signature: 'v=1; d=attacker.example; d=example.com; s=mail; h=from:to:subject; b=abcdefgh12345678' },
+  'forged signature copying a passing signature prefix': { signature: 'v=1; d=example.com; s=mail; h=from:to; b=abcdefgh12345678', extra: ['DKIM-Signature: v=1; d=example.com; s=mail; h=from:to:subject; b=abcdefghFORGED'] },
+  'properties hidden in quoted reason': { auth: 'mx.cloudflare.net; dkim=pass reason="ok header.d=example.com header.s=mail header.b=abcdefgh"; dmarc=pass header.from=example.com' },
+  'empty envelope used for bounces': { envelopeFrom: '' },
+  'envelope matching without authenticated From': { envelopeFrom: 'alice@example.com', auth: 'mx.cloudflare.net; spf=pass; dmarc=fail' },
+  'wrong account email': { from: 'bob@example.com' },
+  'multiple From mailboxes': { from: 'alice@example.com>, Bob <bob@example.com' },
+  'duplicate From header': { extra: ['From: bob@example.com'] },
+  'duplicate Subject header': { extra: ['Subject: unrelated'] },
+  'duplicate To header': { extra: ['To: attacker@example.com'] },
+  'different sender': { extra: ['Sender: attacker@example.com'] },
+  'wrong signed recipient': { to: 'attacker@example.com' },
+  'automatic response': { extra: ['Auto-Submitted: auto-replied'] },
+  'mailing list': { extra: ['List-Id: list.example.com'] },
+  'bulk mail': { extra: ['Precedence: bulk'] },
+  'reply': { extra: ['In-Reply-To: <old@example.com>'] },
+  'reply subject': { rawSubject: 'Re: SEKAI-PASS-VERIFY ' + 'a'.repeat(43) },
+  'oversize message': { size: 256 * 1024 + 1 },
+})) {
+  test(`inbound rejects ${name} without consuming the pending challenge`, async t => {
+    const { request, env, sqlite } = setup(t);
+    env.EMAIL_VERIFY_INBOX = inbox;
+    const challenge = await (await request('/api/auth/email/inbound/start', {})).json();
+    const fixture = inboundFixture(challenge.subject, options);
+    await worker.email(fixture.message, env);
+    assert.equal(fixture.rejected(), true);
+    assert.equal(sqlite.prepare('SELECT received_at FROM inbound_email_verifications').get()!.received_at, null);
+    assert.equal(sqlite.prepare("SELECT email_verified FROM users WHERE id = 'alice'").get()!.email_verified, 0);
+  });
+}
+
+test('inbound accepts only the first trusted authentication result and a MIME-encoded subject', async t => {
+  const { request, env } = setup(t); env.EMAIL_VERIFY_INBOX = inbox;
+  const challenge = await (await request('/api/auth/email/inbound/start', {})).json();
+  const fixture = inboundFixture(challenge.subject, {
+    auth: trustedAuth.replace('dkim=pass', 'dkim=pass (comment, with; punctuation)') + ', attacker.example; dmarc=fail',
+    envelopeFrom: 'bounce@provider.example',
+    rawSubject: '=?UTF-8?B?' + Buffer.from(challenge.subject).toString('base64') + '?=',
+  });
+  await worker.email(fixture.message, env); assert.equal(fixture.rejected(), false);
+});
+
+for (const condition of ['expired', 'email changed', 'duplicate email', 'deleted account', 'replaced token']) {
+  test(`inbound proof fails after ${condition}`, async t => {
+    const { request, env, sqlite, addUser } = setup(t); env.EMAIL_VERIFY_INBOX = inbox;
+    const challenge = await (await request('/api/auth/email/inbound/start', {})).json();
+    if (condition === 'expired') sqlite.exec('UPDATE inbound_email_verifications SET expires_at = 0');
+    if (condition === 'email changed') sqlite.exec("UPDATE users SET email = 'new@example.com' WHERE id = 'alice'");
+    if (condition === 'duplicate email') addUser('duplicate', 'ALICE@example.com');
+    if (condition === 'deleted account') sqlite.exec("DELETE FROM users WHERE id = 'alice'");
+    if (condition === 'replaced token') {
+      sqlite.exec('DELETE FROM auth_rate_limits');
+      await request('/api/auth/email/inbound/start', {});
+    }
+    const fixture = inboundFixture(challenge.subject); await worker.email(fixture.message, env);
+    assert.equal(fixture.rejected(), true);
+    assert.notEqual((await request('/api/auth/email/inbound/confirm', { token: challenge.token })).status, 200);
+  });
+}
+
+test('inbound confirmation rechecks expiry and account email after receipt', async t => {
+  const { request, env, sqlite } = setup(t); env.EMAIL_VERIFY_INBOX = inbox;
+  const challenge = await (await request('/api/auth/email/inbound/start', {})).json();
+  await worker.email(inboundFixture(challenge.subject).message, env);
+  sqlite.exec('UPDATE inbound_email_verifications SET expires_at = 0');
+  assert.equal((await request('/api/auth/email/inbound/confirm', { token: challenge.token })).status, 400);
+  sqlite.prepare('UPDATE inbound_email_verifications SET expires_at = ?').run(Date.now() + 60000);
+  sqlite.exec("UPDATE users SET email = 'new@example.com' WHERE id = 'alice'");
+  assert.equal((await request('/api/auth/email/inbound/confirm', { token: challenge.token })).status, 400);
+});
+
+test('inbound rate limits do not block outbound mail and disabled routing creates no challenge', async t => {
+  const { request, env, sqlite } = setup(t);
+  assert.equal((await (await request('/api/auth/email/inbound')).json()).available, false);
+  assert.equal((await request('/api/auth/email/inbound/start', {})).status, 503);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM auth_rate_limits').get()!.n, 0);
+  env.EMAIL_VERIFY_INBOX = inbox;
+  assert.equal((await request('/api/auth/email/inbound/start', {})).status, 200);
+  const limited = await request('/api/auth/email/inbound/start', {});
+  assert.equal(limited.status, 429); assert.ok(Number(limited.headers.get('retry-after')) > 0);
+  assert.equal((await request('/api/auth/email/send', {})).status, 200);
+  sqlite.exec("DELETE FROM auth_rate_limits WHERE key LIKE 'inbound:minute:%'; UPDATE auth_rate_limits SET count = 5 WHERE key LIKE 'inbound:hour:%'");
+  assert.equal((await request('/api/auth/email/inbound/start', {})).status, 429);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM auth_rate_limits WHERE key LIKE 'inbound:minute:%'").get()!.n, 0);
+});
+
+test('branded mail retains the same one-time link in HTML and text without click tracking', () => {
+  const token = randomOAuthValue();
+  const content = verificationEmailContent(origin, token);
+  assert.ok(content.text.includes(`${origin}/verify-email#token=${token}`));
+  assert.equal(content.html.match(new RegExp(`#token=${token}`, 'g'))?.length, 3);
+  assert.ok(content.html.includes('alt="SEKAI Pass"'));
+  assert.ok(content.html.includes('/images/email/sekai-pass-light.png'));
+  assert.ok(content.html.includes('font-family:Inter,Arial'));
+  assert.ok(!content.html.includes('<script'));
+  assert.throws(() => verificationEmailContent('https://user:pass@example.com', token));
+  assert.throws(() => verificationEmailContent(origin, '<script>'));
 });
 
 test('expiry, email changes, wrong tokens and duplicate historical addresses fail closed', async t => {

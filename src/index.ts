@@ -24,6 +24,7 @@ import { filterUserData, SCOPES, hasScopes } from "./lib/scope.ts";
 import { isOIDCRequest } from "./lib/oidc-scope.ts";
 import { generateIDToken } from "./lib/id-token.ts";
 import { isEmailVerified, type EmailBindings } from './lib/email-verification.ts';
+import { receiveVerificationEmail } from './lib/inbound-email-verification.ts';
 import {
   generateOIDCMetadata,
   generateAuthorizationServerMetadata
@@ -616,10 +617,12 @@ app.get("*", async (c) => {
  */
 export default {
   fetch: app.fetch,
+  email: receiveVerificationEmail,
   async scheduled(event: ScheduledEvent, env: Bindings, ctx: ExecutionContext) {
     const now = Date.now();
     await env.DB.batch([
       env.DB.prepare('DELETE FROM email_verifications WHERE expires_at <= ?').bind(now),
+      env.DB.prepare('DELETE FROM inbound_email_verifications WHERE expires_at <= ?').bind(now),
       env.DB.prepare('DELETE FROM auth_tickets WHERE expires_at <= ?').bind(now),
       env.DB.prepare('DELETE FROM auth_rate_limits WHERE reset_at <= ?').bind(now),
     ]);

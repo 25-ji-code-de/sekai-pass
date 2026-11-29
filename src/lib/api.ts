@@ -44,6 +44,7 @@ import {
 } from "./applications.ts";
 import { isUniqueConstraintError } from "./db-errors.ts";
 import { confirmEmailVerification, requestEmailVerification, EmailVerificationError, isEmailVerified, normalizeEmail, type EmailBindings } from './email-verification.ts';
+import { startInboundVerification, inboundVerificationStatus, confirmInboundVerification } from './inbound-email-verification.ts';
 import { saveAuthTicket, readAuthTicket, ticketCookieName } from './auth-tickets.ts';
 import { autoLinkExternalAccount, findEmailAccounts, trustedExternalEmail, recoverExternalAccount } from './external-accounts.ts';
 import {
@@ -511,6 +512,39 @@ apiRouter.post('/auth/email/verify', async (c) => {
   } catch (error) {
     if (error instanceof EmailVerificationError) return c.json({ error: error.message }, error.status);
     return c.json({ error: '邮箱验证失败，请稍后重试。' }, 503);
+  }
+});
+
+apiRouter.get('/auth/email/inbound', async (c) => {
+  const user = c.get('user'), session = c.get('session');
+  if (!user || !session) return c.json({ error: '请先登录需要验证邮箱的账号。' }, 401);
+  try { return c.json(await inboundVerificationStatus(c.env, user.id, session.id)); }
+  catch { return c.json({ error: '暂时无法检查邮件，请稍后重试。' }, 503); }
+});
+
+apiRouter.post('/auth/email/inbound/start', async (c) => {
+  const user = c.get('user'), session = c.get('session');
+  if (!user || !session) return c.json({ error: '请先登录需要验证邮箱的账号。' }, 401);
+  try { return c.json(await startInboundVerification(c.env, user.id, session.id, clientIp(c))); }
+  catch (error) {
+    if (error instanceof EmailVerificationError) {
+      if (error.retryAfter) c.header('Retry-After', String(error.retryAfter));
+      return c.json({ error: error.message, code: error.code, retry_after: error.retryAfter }, error.status);
+    }
+    return c.json({ error: '暂时无法生成验证邮件，请稍后重试。' }, 503);
+  }
+});
+
+apiRouter.post('/auth/email/inbound/confirm', async (c) => {
+  const user = c.get('user'), session = c.get('session');
+  if (!user || !session) return c.json({ error: '请先登录需要验证邮箱的账号。' }, 401);
+  const body = await c.req.json().catch(() => ({}));
+  try {
+    await confirmInboundVerification(c.env, user.id, session.id, body.token);
+    return c.json({ verified: true });
+  } catch (error) {
+    if (error instanceof EmailVerificationError) return c.json({ error: error.message }, error.status);
+    return c.json({ error: '暂时无法确认验证，请稍后重试。' }, 503);
   }
 });
 

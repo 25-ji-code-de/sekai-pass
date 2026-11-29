@@ -1849,3 +1849,15 @@ input[type="url"]:valid:not(:placeholder-shown) {
 .verification-address { overflow-wrap: anywhere; }
 .verification-copy { line-height: 1.6; margin-bottom: 12px; }
 .verification-actions [hidden] { display: none; }
+.inbound-verification { margin-top: 28px; padding-top: 24px; border-top: var(--sekai-hairline-divider); text-align: left; }
+.inbound-verification[hidden], .inbound-verification [hidden] { display: none; }
+.inbound-verification h2 { margin-bottom: 16px; font-size: 20px; }
+.inbound-verification label { display: block; margin: 16px 0 8px; font-weight: 600; }
+.inbound-field { display: grid; gap: 8px; }
+.inbound-field :is(input, textarea) { box-sizing: border-box; width: 100%; min-width: 0; margin: 0; font-size: 14px; line-height: 1.6; }
+.inbound-field textarea { resize: vertical; overflow-wrap: anywhere; }
+.inbound-field button { min-height: 44px; }
+.inbound-verification .verification-copy { margin-top: 16px; overflow-wrap: anywhere; }
+.inbound-compose { display: block; padding: 12px 24px; border-radius: var(--sekai-radius-control); background: rgb(var(--sekai-accent)); color: rgb(var(--sekai-fg-on-accent)); text-align: center; text-decoration: none; font-weight: 600; line-height: 1.5; }
+.inbound-compose:hover { background: rgb(var(--sekai-accent-hover)); color: rgb(var(--sekai-fg-on-accent)); }
+.inbound-compose:focus-visible { outline: 2px solid rgb(var(--sekai-accent)); outline-offset: 3px; }

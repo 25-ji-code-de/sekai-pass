@@ -19,6 +19,8 @@ compatibility_flags = ["nodejs_compat"]
 
 [vars]
 ENVIRONMENT = "production"
+PUBLIC_ORIGIN = "https://id.nightcord.de5.net"
+EMAIL_FROM = "pass@sekai.cc.cd"
 TURNSTILE_SITE_KEY = "${TURNSTILE_SITE_KEY}"
 HCAPTCHA_SITE_KEY = "${HCAPTCHA_SITE_KEY}"
 GOOGLE_CLIENT_ID = "${GOOGLE_CLIENT_ID}"
@@ -26,6 +28,9 @@ MICROSOFT_CLIENT_ID = "${MICROSOFT_CLIENT_ID}"
 GITHUB_CLIENT_ID = "${GH_OAUTH_CLIENT_ID}"
 X_CLIENT_ID = "${X_CLIENT_ID}"
 LINUXDO_CLIENT_ID = "${LINUXDO_CLIENT_ID}"
+
+[[send_email]]
+name = "EMAIL"
 
 # Static assets configuration
 [assets]

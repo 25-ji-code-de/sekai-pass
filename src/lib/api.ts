@@ -15,7 +15,7 @@
  */
 
 
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { getCookie, setCookie } from "hono/cookie";
 import { initializeLucia } from "./auth.ts";
 import { hashPassword, verifyPassword, generateId } from "./password.ts";
@@ -31,8 +31,7 @@ import {
   type RegistrationResponseJSON,
 } from "@simplewebauthn/server";
 import { createChallengeState, generatePoWChallenge, verifyPoWHash, POW_DIFFICULTY, POW_DIFFICULTY_STRICT, type ChallengeState } from "./pow.ts";
-import { validateScopeParameter, formatScopes } from "./scope.ts";
-import { isOIDCRequest } from "./oidc-scope.ts";
+import { prepareAuthorization, completeAuthorization, authorizationTarget } from "./authorization.ts";
 import {
   listApplications,
   getApplication,
@@ -44,6 +43,9 @@ import {
   MAX_APPS_PER_USER,
 } from "./applications.ts";
 import { isUniqueConstraintError } from "./db-errors.ts";
+import { confirmEmailVerification, requestEmailVerification, EmailVerificationError, isEmailVerified, normalizeEmail, type EmailBindings } from './email-verification.ts';
+import { saveAuthTicket, readAuthTicket, ticketCookieName } from './auth-tickets.ts';
+import { autoLinkExternalAccount, findEmailAccounts, trustedExternalEmail, recoverExternalAccount } from './external-accounts.ts';
 import {
   buildAuthorizationUrl,
   createPKCEChallenge,
@@ -85,7 +87,7 @@ import {
   type StoredPasskeyRow,
 } from "./passkeys.ts";
 
-type Bindings = ExternalAuthEnv & {
+type Bindings = ExternalAuthEnv & Partial<EmailBindings> & {
   DB: D1Database;
   KV: KVNamespace;
   TURNSTILE_SECRET_KEY: string;
@@ -110,6 +112,7 @@ type ExternalFlowState = {
   redirect: string;
   mode: "login" | "link";
   userId?: string;
+  sessionId?: string;
   createdAt: number;
 };
 
@@ -120,6 +123,23 @@ type ExternalPendingState = {
 };
 
 const EXTERNAL_FLOW_TTL = 10 * 60;
+type ApiContext = Context<{ Bindings: Bindings; Variables: Variables }>;
+
+function setFlowCookie(c: ApiContext, ticket: string, browser: string) {
+  setCookie(c, ticketCookieName(ticket), browser, {
+    httpOnly: true, secure: new URL(c.req.url).protocol === 'https:',
+    sameSite: 'Lax', path: '/', maxAge: EXTERNAL_FLOW_TTL,
+  });
+}
+
+function browserForTicket(c: ApiContext, ticket: string): string {
+  return getCookie(c, ticketCookieName(ticket)) || '';
+}
+
+async function startVerification(c: ApiContext, userId: string): Promise<boolean> {
+  try { return (await requestEmailVerification(c.env, userId, clientIp(c))).sent; }
+  catch { return false; } // Account creation succeeds; the verification page offers resend.
+}
 
 function externalCallbackUrl(requestUrl: string, provider: ExternalProviderId): string {
   return `${new URL(requestUrl).origin}/api/auth/external/${provider}/callback`;
@@ -132,9 +152,10 @@ function externalErrorRedirect(message: string, mode: "login" | "link" = "login"
 }
 
 async function createExternalSession(
-  c: any,
+  c: ApiContext,
   userId: string,
   redirect: string,
+  browser: string,
 ): Promise<string> {
   const lucia = initializeLucia(c.env.DB);
   const session = await lucia.createSession(userId, {});
@@ -142,31 +163,10 @@ async function createExternalSession(
   setCookie(c, sessionCookie.name, sessionCookie.value, sessionCookie.attributes);
 
   const ticket = randomOAuthValue();
-  await c.env.KV.put(
-    `external:handoff:${ticket}`,
-    JSON.stringify({ sessionId: session.id, redirect }),
-    { expirationTtl: EXTERNAL_FLOW_TTL },
-  );
+  await saveAuthTicket(c.env.DB, 'external:handoff', ticket, browser,
+    { sessionId: session.id, redirect }, EXTERNAL_FLOW_TTL * 1000);
+  setFlowCookie(c, ticket, browser);
   return ticket;
-}
-
-function parseRedirectUris(redirectUris: string): string[] {
-  try {
-    const parsed = JSON.parse(redirectUris);
-    if (Array.isArray(parsed)) return parsed;
-    return [String(parsed)];
-  } catch {
-    return redirectUris.split(',').map(uri => uri.trim()).filter(uri => uri.length > 0);
-  }
-}
-
-function isLoopback(url: string): boolean {
-  try {
-    const hostname = new URL(url).hostname;
-    return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]' || hostname.startsWith('127.');
-  } catch {
-    return false;
-  }
 }
 
 type ProfileFieldError = { error: string };
@@ -245,73 +245,10 @@ function mapUserRow(row: Record<string, unknown> | null) {
     id: row.id,
     username: row.username,
     email: row.email,
+    email_verified: isEmailVerified(row.email_verified),
     display_name: row.display_name,
     avatar_url: row.avatar_url,
     bio: row.bio
-  };
-}
-
-type AuthorizeValidation =
-  | { error: string; status: 400 | 403 | 404 }
-  | {
-      client_id: string;
-      redirect_uri: string;
-      code_challenge: string;
-      method: string;
-      state: string | null;
-      scope: string;
-      nonce: string | null;
-    };
-
-function validateAuthorizeRequest(
-  body: Record<string, any>,
-  app: { redirect_uris: string } | null
-): AuthorizeValidation {
-  const { client_id, redirect_uri, code_challenge, code_challenge_method, action, state } = body;
-
-  if (action === "deny") {
-    return { error: "access_denied", status: 403 };
-  }
-
-  if (!client_id || !redirect_uri) {
-    return { error: "缺少必要参数", status: 400 };
-  }
-
-  if (!app) {
-    return { error: "应用不存在", status: 404 };
-  }
-
-  const allowedUris = parseRedirectUris(app.redirect_uris);
-  if (!allowedUris.includes(redirect_uri)) {
-    return { error: "Invalid redirect URI", status: 400 };
-  }
-
-  if (redirect_uri.startsWith('http:') && !isLoopback(redirect_uri)) {
-    return { error: "redirect_uri must use HTTPS", status: 400 };
-  }
-
-  if (!code_challenge) {
-    return { error: "code_challenge is required (PKCE mandatory)", status: 400 };
-  }
-
-  const method = code_challenge_method || 'S256';
-  if (method !== 'S256') {
-    return { error: "Only S256 code_challenge_method is supported", status: 400 };
-  }
-
-  const scopeValidation = validateScopeParameter(body.scope || null);
-  if (!scopeValidation.valid) {
-    return { error: scopeValidation.error || "Invalid scope", status: 400 };
-  }
-
-  return {
-    client_id,
-    redirect_uri,
-    code_challenge,
-    method,
-    state: state || null,
-    scope: formatScopes(scopeValidation.scopes),
-    nonce: body.nonce || null
   };
 }
 
@@ -522,6 +459,14 @@ apiRouter.use("*", async (c, next) => {
   await next();
 });
 
+// Consent data and one-time codes must never enter browser or CDN caches.
+apiRouter.use("/oauth/*", async (c, next) => {
+  await next();
+  c.header("Cache-Control", "no-store");
+  c.header("CDN-Cache-Control", "no-store");
+  c.header("Pragma", "no-cache");
+});
+
 // OAuth callback and handoff responses contain one-time credentials and must
 // never be cached by an edge or browser.
 apiRouter.use("/auth/external/*", async (c, next) => {
@@ -534,6 +479,36 @@ apiRouter.use("/auth/passkeys/*", async (c, next) => {
   await next();
   c.header("Cache-Control", "no-store");
   c.header("CDN-Cache-Control", "no-store");
+});
+
+apiRouter.use('/auth/email/*', async (c, next) => {
+  await next();
+  c.header('Cache-Control', 'no-store');
+  c.header('CDN-Cache-Control', 'no-store');
+});
+
+apiRouter.post('/auth/email/send', async (c) => {
+  const user = c.get('user');
+  if (!user) return c.json({ error: '请先登录需要验证邮箱的账号。' }, 401);
+  try {
+    return c.json(await requestEmailVerification(c.env, user.id, clientIp(c)));
+  } catch (error) {
+    if (error instanceof EmailVerificationError) return c.json({ error: error.message }, error.status);
+    return c.json({ error: '暂时无法发送验证邮件，请稍后重试。' }, 503);
+  }
+});
+
+apiRouter.post('/auth/email/verify', async (c) => {
+  const user = c.get('user');
+  if (!user) return c.json({ error: '请先登录需要验证邮箱的原账号。' }, 401);
+  const body = await c.req.json().catch(() => ({}));
+  try {
+    await confirmEmailVerification(c.env.DB, user.id, body.token);
+    return c.json({ verified: true });
+  } catch (error) {
+    if (error instanceof EmailVerificationError) return c.json({ error: error.message }, error.status);
+    return c.json({ error: '邮箱验证失败，请稍后重试。' }, 503);
+  }
 });
 
 // Enabled upstream providers only. Client ids and secrets are never returned.
@@ -566,11 +541,12 @@ apiRouter.post("/auth/external/:provider/start", async (c) => {
     redirect,
     mode,
     userId: mode === "link" ? user.id : undefined,
+    sessionId: mode === "link" ? c.get("session")?.id : undefined,
     createdAt: Date.now(),
   };
-  await c.env.KV.put(`external:flow:${state}`, JSON.stringify(flow), {
-    expirationTtl: EXTERNAL_FLOW_TTL,
-  });
+  const browser = randomOAuthValue();
+  await saveAuthTicket(c.env.DB, 'external:flow', state, browser, flow, EXTERNAL_FLOW_TTL * 1000);
+  setFlowCookie(c, state, browser);
 
   const callbackUrl = externalCallbackUrl(c.req.url, providerId);
   const challenge = await createPKCEChallenge(verifier);
@@ -593,17 +569,9 @@ apiRouter.get("/auth/external/:provider/callback", async (c) => {
     return c.redirect(externalErrorRedirect("登录请求无效"));
   }
 
-  const key = `external:flow:${state}`;
-  const raw = await c.env.KV.get(key);
-  if (!raw) return c.redirect(externalErrorRedirect("登录请求已失效，请重试"));
-  await c.env.KV.delete(key);
-
-  let flow: ExternalFlowState;
-  try {
-    flow = JSON.parse(raw) as ExternalFlowState;
-  } catch {
-    return c.redirect(externalErrorRedirect("登录请求无效"));
-  }
+  const browser = browserForTicket(c, state);
+  const flow = await readAuthTicket<ExternalFlowState>(c.env.DB, 'external:flow', state, browser, true);
+  if (!flow) return c.redirect(externalErrorRedirect("登录请求已失效或不属于此浏览器，请重试"));
   if (
     flow.provider !== providerId ||
     Date.now() - flow.createdAt > EXTERNAL_FLOW_TTL * 1000
@@ -638,7 +606,9 @@ apiRouter.get("/auth/external/:provider/callback", async (c) => {
     ).bind(providerId, identity.subject).first();
 
     if (flow.mode === "link") {
-      if (!flow.userId) return c.redirect(externalErrorRedirect("绑定请求无效", "link"));
+      if (!flow.userId || !flow.sessionId) return c.redirect(externalErrorRedirect("绑定请求无效", "link"));
+      const active = await initializeLucia(c.env.DB).validateSession(flow.sessionId);
+      if (active.user?.id !== flow.userId) return c.redirect(externalErrorRedirect("请重新登录后绑定", "link"));
       if (linked && linked.user_id !== flow.userId) {
         return c.redirect(externalErrorRedirect("该第三方账号已绑定其他 SEKAI Pass 账号", "link"));
       }
@@ -651,15 +621,21 @@ apiRouter.get("/auth/external/:provider/callback", async (c) => {
     }
 
     if (linked) {
-      const ticket = await createExternalSession(c, String(linked.user_id), flow.redirect);
+      const ticket = await createExternalSession(c, String(linked.user_id), flow.redirect, browser);
+      return c.redirect(`/external/complete?ticket=${encodeURIComponent(ticket)}`);
+    }
+
+    const autoLinkedUser = await recoverExternalAccount(c.env.DB, identity)
+      || await autoLinkExternalAccount(c.env.DB, identity);
+    if (autoLinkedUser) {
+      const ticket = await createExternalSession(c, autoLinkedUser, flow.redirect, browser);
       return c.redirect(`/external/complete?ticket=${encodeURIComponent(ticket)}`);
     }
 
     const ticket = randomOAuthValue();
     const pending: ExternalPendingState = { identity, redirect: flow.redirect, createdAt: Date.now() };
-    await c.env.KV.put(`external:pending:${ticket}`, JSON.stringify(pending), {
-      expirationTtl: EXTERNAL_FLOW_TTL,
-    });
+    await saveAuthTicket(c.env.DB, 'external:pending', ticket, browser, pending, EXTERNAL_FLOW_TTL * 1000);
+    setFlowCookie(c, ticket, browser);
     return c.redirect(`/external/complete?ticket=${encodeURIComponent(ticket)}`);
   } catch (error) {
     console.error(`External auth callback failed (${providerId}):`, error);
@@ -670,15 +646,15 @@ apiRouter.get("/auth/external/:provider/callback", async (c) => {
 apiRouter.get("/auth/external/pending", async (c) => {
   const ticket = c.req.query("ticket") || "";
   if (!ticket) return c.json({ error: "登录票据无效" }, 400);
-  const raw = await c.env.KV.get(`external:pending:${ticket}`);
-  if (!raw) return c.json({ error: "登录票据已失效，请重新登录" }, 410);
-  const pending = JSON.parse(raw) as ExternalPendingState;
+  const pending = await readAuthTicket<ExternalPendingState>(c.env.DB, 'external:pending', ticket, browserForTicket(c, ticket));
+  if (!pending) return c.json({ error: "登录票据已失效，请重新登录" }, 410);
   if (Date.now() - pending.createdAt > EXTERNAL_FLOW_TTL * 1000) {
     return c.json({ error: "登录票据已失效，请重新登录" }, 410);
   }
   const provider = getExternalProvider(pending.identity.provider);
   return c.json({
     needs_profile: true,
+    account_exists: (await findEmailAccounts(c.env.DB, pending.identity.email)).length > 0,
     provider: { id: provider.id, name: provider.name, icon: provider.icon },
     profile: {
       email: pending.identity.email,
@@ -693,25 +669,40 @@ apiRouter.post("/auth/external/handoff", async (c) => {
   const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
   const ticket = typeof body.ticket === "string" ? body.ticket : "";
   if (!ticket) return c.json({ error: "登录票据无效" }, 400);
-  const key = `external:handoff:${ticket}`;
-  const raw = await c.env.KV.get(key);
-  if (!raw) return c.json({ error: "登录票据已失效，请重新登录" }, 410);
-  const handoff = JSON.parse(raw) as { sessionId: string; redirect: string };
+  const handoff = await readAuthTicket<{ sessionId: string; redirect: string }>(
+    c.env.DB, 'external:handoff', ticket, browserForTicket(c, ticket), true);
+  if (!handoff) return c.json({ error: "登录票据已失效，请重新登录" }, 410);
   const lucia = initializeLucia(c.env.DB);
-  let session;
-  let user;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    ({ session, user } = await lucia.validateSession(handoff.sessionId));
-    if (session && user) break;
-    if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 100 * (attempt + 1)));
-  }
+  const { session, user } = await lucia.validateSession(handoff.sessionId);
   if (!session || !user) return c.json({ error: "登录会话无效" }, 401);
   const response = c.json({
     token: session.id,
     redirect: sanitizeInternalRedirect(handoff.redirect),
   }, 200, { "Cache-Control": "no-store", Pragma: "no-cache" });
-  await c.env.KV.delete(key);
   return response;
+});
+
+// When email cannot establish ownership, confirm with an existing account session.
+apiRouter.post('/auth/external/link-pending', async (c) => {
+  const user = c.get('user');
+  if (!user) return c.json({ error: '请先登录原账号，再确认关联。' }, 401);
+  const body = await c.req.json().catch(() => ({}));
+  const ticket = typeof body.ticket === 'string' ? body.ticket : '';
+  const pending = await readAuthTicket<ExternalPendingState>(c.env.DB, 'external:pending', ticket, browserForTicket(c, ticket));
+  if (!pending) return c.json({ error: '登录请求已过期，请重新使用第三方登录。' }, 410);
+  if (body.confirm !== true) return c.json({ error: '请确认关联此第三方账号。' }, 400);
+  const candidates = await findEmailAccounts(c.env.DB, pending.identity.email);
+  if (candidates.length !== 1 || candidates[0].id !== user.id) {
+    return c.json({ error: '当前登录账号与该邮箱对应的账号不同，请切换账号后重试。' }, 409);
+  }
+  await c.env.DB.prepare(`INSERT INTO oauth_accounts (provider, provider_user_id, user_id, created_at)
+    VALUES (?, ?, ?, ?) ON CONFLICT(provider, provider_user_id) DO NOTHING`)
+    .bind(pending.identity.provider, pending.identity.subject, user.id, Date.now()).run();
+  const linked = await c.env.DB.prepare('SELECT user_id FROM oauth_accounts WHERE provider = ? AND provider_user_id = ?')
+    .bind(pending.identity.provider, pending.identity.subject).first<{ user_id: string }>();
+  if (linked?.user_id !== user.id) return c.json({ error: '此第三方账号已经关联其他账号。' }, 409);
+  await readAuthTicket(c.env.DB, 'external:pending', ticket, browserForTicket(c, ticket), true);
+  return c.json({ success: true, redirect: sanitizeExternalLoginRedirect(pending.redirect) });
 });
 
 apiRouter.post("/auth/external/complete", async (c) => {
@@ -737,10 +728,9 @@ apiRouter.post("/auth/external/complete", async (c) => {
     );
     if (captchaError) return c.json({ error: captchaError }, 400);
 
-    const pendingKey = `external:pending:${ticket}`;
-    const raw = await c.env.KV.get(pendingKey);
-    if (!raw) return c.json({ error: "登录票据已失效，请重新登录" }, 410);
-    const pending = JSON.parse(raw) as ExternalPendingState;
+    const browser = browserForTicket(c, ticket);
+    const pending = await readAuthTicket<ExternalPendingState>(c.env.DB, 'external:pending', ticket, browser);
+    if (!pending) return c.json({ error: "登录票据已失效，请重新登录" }, 410);
     if (Date.now() - pending.createdAt > EXTERNAL_FLOW_TTL * 1000) {
       return c.json({ error: "登录票据已失效，请重新登录" }, 410);
     }
@@ -750,12 +740,12 @@ apiRouter.post("/auth/external/complete", async (c) => {
     ).bind(pending.identity.provider, pending.identity.subject).first();
     if (existingAccount) return c.json({ error: "该第三方账号已绑定，请重新登录" }, 409);
 
-    const existingUser = await c.env.DB.prepare(
-      "SELECT id FROM users WHERE username = ? OR email = ?",
-    ).bind(username, email).first();
-    if (existingUser) {
-      return c.json({ error: "用户名或邮箱已被使用，请先登录已有账号后绑定" }, 409);
+    if ((await findEmailAccounts(c.env.DB, email)).length) {
+      return c.json({ error: "此邮箱已有账号，请登录原账号以确认关联。", code: 'account_exists' }, 409);
     }
+    const existingUser = await c.env.DB.prepare('SELECT id FROM users WHERE username = ?').bind(username).first();
+    if (existingUser) return c.json({ error: "用户名已被使用，请换一个用户名。" }, 409);
+    const emailVerified = trustedExternalEmail(pending.identity, email);
 
     const userId = generateId();
     // PBKDF2 hashes are hex-only. This sentinel can never verify as a password
@@ -765,8 +755,8 @@ apiRouter.post("/auth/external/complete", async (c) => {
     await c.env.DB.batch([
       c.env.DB.prepare(
         `INSERT INTO users
-          (id, username, email, hashed_password, display_name, avatar_url, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          (id, username, email, hashed_password, display_name, avatar_url, created_at, updated_at, email_verified, email_verified_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).bind(
         userId,
         username,
@@ -776,14 +766,18 @@ apiRouter.post("/auth/external/complete", async (c) => {
         pending.identity.avatarUrl,
         now,
         now,
+        emailVerified ? 1 : 0,
+        emailVerified ? now : null,
       ),
       c.env.DB.prepare(
         "INSERT INTO oauth_accounts (provider, provider_user_id, user_id, created_at) VALUES (?, ?, ?, ?)",
       ).bind(pending.identity.provider, pending.identity.subject, userId, now),
     ]);
-    await c.env.KV.delete(pendingKey);
-
-    const sessionTicket = await createExternalSession(c, userId, pending.redirect);
+    await readAuthTicket(c.env.DB, 'external:pending', ticket, browser, true);
+    const sent = !emailVerified && await startVerification(c, userId);
+    const redirect = emailVerified ? pending.redirect
+      : `/verify-email?sent=${sent ? '1' : '0'}&continue=${encodeURIComponent(pending.redirect)}`;
+    const sessionTicket = await createExternalSession(c, userId, redirect, browser);
     return c.json({ handoff_ticket: sessionTicket }, 201, { "Cache-Control": "no-store" });
   } catch (error) {
     if (isUniqueConstraintError(error)) {
@@ -1207,7 +1201,8 @@ apiRouter.post("/auth/login", async (c) => {
 apiRouter.post("/auth/register", async (c) => {
   try {
     const body = await c.req.json();
-    const { username, email, p: encryptedPassword, display_name, nonce, fp: fingerprint, ts: timestamp } = body;
+    const { username, p: encryptedPassword, display_name, nonce, fp: fingerprint, ts: timestamp } = body;
+    const email = normalizeEmail(body.email);
 
     if (!username || !email || !encryptedPassword) {
       return c.json({ error: "所有必填项不能为空" }, 400);
@@ -1232,7 +1227,7 @@ apiRouter.post("/auth/register", async (c) => {
     }
 
     const existingUser = await c.env.DB.prepare(
-      "SELECT id FROM users WHERE username = ? OR email = ?"
+      "SELECT id FROM users WHERE username = ? OR lower(trim(email)) = ?"
     ).bind(username, email).first();
 
     if (existingUser) {
@@ -1246,6 +1241,7 @@ apiRouter.post("/auth/register", async (c) => {
     await c.env.DB.prepare(
       "INSERT INTO users (id, username, email, hashed_password, display_name, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
     ).bind(userId, username, email, hashedPassword, display_name || null, now, now).run();
+    const emailVerificationSent = await startVerification(c, userId);
 
     const lucia = initializeLucia(c.env.DB);
     const session = await lucia.createSession(userId, {});
@@ -1261,8 +1257,10 @@ apiRouter.post("/auth/register", async (c) => {
         id: userId,
         username,
         email,
+        email_verified: false,
         display_name
-      }
+      },
+      email_verification_sent: emailVerificationSent,
     }, 200, {
       "Cache-Control": "no-store",
       "Pragma": "no-cache"
@@ -1294,7 +1292,7 @@ apiRouter.get("/auth/me", async (c) => {
 
   // Session attributes may lag behind profile updates; read latest from DB
   const row = await c.env.DB.prepare(
-    "SELECT id, username, email, display_name, avatar_url, bio FROM users WHERE id = ?"
+    "SELECT id, username, email, email_verified, display_name, avatar_url, bio FROM users WHERE id = ?"
   ).bind(user.id).first();
 
   if (!row) {
@@ -1305,6 +1303,7 @@ apiRouter.get("/auth/me", async (c) => {
     id: row.id,
     username: row.username,
     email: row.email,
+    email_verified: isEmailVerified(row.email_verified),
     display_name: row.display_name,
     avatar_url: row.avatar_url,
     bio: row.bio
@@ -1340,7 +1339,7 @@ apiRouter.put("/auth/profile", async (c) => {
     `).bind(...params).run();
 
     const updatedUser = await c.env.DB.prepare(
-      "SELECT id, username, email, display_name, avatar_url, bio FROM users WHERE id = ?"
+      "SELECT id, username, email, email_verified, display_name, avatar_url, bio FROM users WHERE id = ?"
     ).bind(user.id).first();
 
     return c.json({
@@ -1394,67 +1393,39 @@ apiRouter.get("/oauth/app-info", async (c) => {
   });
 });
 
-// OAuth authorize endpoint (API version)
+// Validate the full request before the SPA displays an actionable consent page.
+apiRouter.get("/oauth/authorize", async (c) => {
+  const user = c.get("user");
+  if (!user) return c.json({ error: "Unauthorized" }, 401);
+  if (c.req.query("response_type") !== "code") {
+    return c.json({ error: "Only response_type=code is supported" }, 400);
+  }
+  const prepared = await prepareAuthorization(c.env.DB, c.req.query());
+  if ('error' in prepared) return c.json({ error: prepared.error }, prepared.status);
+  return c.json({
+    ...prepared,
+    redirect_target: authorizationTarget(prepared.request.redirect_uri),
+    user: { id: user.id, username: user.username, avatar_url: user.avatarUrl },
+  });
+});
+
 apiRouter.post("/oauth/authorize", async (c) => {
   const user = c.get("user");
-
-  if (!user) {
-    return c.json({ error: "未授权" }, 401);
-  }
-
+  if (!user) return c.json({ error: "Unauthorized" }, 401);
+  let body: Record<string, unknown>;
   try {
-    const body = await c.req.json();
-    const app = body.client_id
-      ? await c.env.DB.prepare(
-          "SELECT * FROM applications WHERE client_id = ?"
-        ).bind(body.client_id).first()
-      : null;
-
-    const validated = validateAuthorizeRequest(
-      body,
-      app ? { redirect_uris: app.redirect_uris as string } : null
-    );
-
-    if ('error' in validated) {
-      return c.json({ error: validated.error }, validated.status);
-    }
-
-    const { client_id, redirect_uri, code_challenge, method, state, scope, nonce } = validated;
-    const code = generateId(32);
-    const expiresAt = Date.now() + 10 * 60 * 1000; // 10 minutes
-    const createdAt = Date.now();
-
-    await c.env.DB.prepare(
-      "INSERT INTO auth_codes (code, user_id, client_id, redirect_uri, expires_at, created_at, code_challenge, code_challenge_method, state, scope) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-    ).bind(code, user.id, client_id, redirect_uri, expiresAt, createdAt, code_challenge, method, state, scope).run();
-
-    if (isOIDCRequest(scope)) {
-      await c.env.DB.prepare(
-        "INSERT INTO oidc_auth_data (code, nonce, auth_time) VALUES (?, ?, ?)"
-      ).bind(code, nonce, createdAt).run();
-
-      try {
-        await c.env.DB.prepare(
-          "UPDATE users SET last_auth_time = ? WHERE id = ?"
-        ).bind(createdAt, user.id).run();
-      } catch {
-        // Backward-compatible with databases created before last_auth_time.
-      }
-    }
-
-    // OAuth 2.1: Include issuer parameter to prevent mix-up attacks
-    const issuer = new URL(c.req.url).origin;
-
-    return c.json({
-      success: true,
-      code,
-      iss: issuer,
-      state: state || undefined
-    });
-  } catch (error) {
-    console.error("OAuth authorize error:", error);
-    return c.json({ error: "授权失败" }, 500);
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "Invalid JSON" }, 400);
   }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return c.json({ error: "Invalid request body" }, 400);
+  }
+  if (body.action !== "allow" && body.action !== "deny") return c.json({ error: "Invalid action" }, 400);
+  const prepared = await prepareAuthorization(c.env.DB, body);
+  if ('error' in prepared) return c.json({ error: prepared.error }, prepared.status);
+  const result = await completeAuthorization(c.env.DB, user.id, prepared.request, new URL(c.req.url).origin, body.action);
+  return c.json(result);
 });
 
 /* ═══════════════════════════════════════════════════════════════════

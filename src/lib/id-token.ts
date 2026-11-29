@@ -24,27 +24,7 @@ import { getCurrentSigningKey, getSigningKeyByKid } from "./keys.ts";
 import { getClaimsForScope } from "./oidc-scope.ts";
 import { SCOPES, parseScopes } from "./scope.ts";
 
-/**
- * `email_verified` 的值。
- *
- * ── 为什么是 false ────────────────────────────────────────────────
- *
- * 本服务**没有任何邮箱验证流程**：注册时只要求邮箱在库里唯一，不发确认信，
- * 库里也没有记录验证状态的字段。也就是说，谁都可以拿别人的邮箱注册。
- *
- * 这里此前硬编码 `true`，注释写的是 `// Assuming verified` —— 但 OIDC Core
- * §5.1 对这个 claim 的定义是「True 当且仅当该邮箱**已被验证**」。发 `true`
- * 就是在向依赖方断言一件我们从没做过的事。
- *
- * 后果不是抽象的：很多接入方按「邮箱已验证」做账号关联（「这个邮箱已经有
- * 账号了，帮你合并」）。于是攻击者用受害者的邮箱在这里注册，去登录那个接入方，
- * 就接管了受害者在**那边**的账号。开放平台上线后接入方不再只有我们自己，
- * 这条尤其要紧。
- *
- * 改成 `false` 是**如实陈述**，不是降级。真要发 `true`，得先有验证流程 ——
- * 那是产品决定，不是这个常量的事。
- */
-export const EMAIL_VERIFIED = false;
+import { isEmailVerified } from './email-verification.ts';
 
 /**
  * `acr`（Authentication Context Class Reference）的值。
@@ -57,7 +37,7 @@ export const EMAIL_VERIFIED = false;
  * **有具体要求**的等级：要求对申请人做身份核验（比对政府证件或等效手段）、
  * 对凭据强度与生命周期有规定、还要可审计。
  *
- * 本服务的实际情况是：自助注册，填一个**连确认信都不发**的邮箱，加一个密码。
+ * 本服务的实际情况是：自助注册，验证邮箱并选择登录方式。邮箱验证不等于实名身份核验。
  * 这离 Silver 差得很远 —— 发这个值等于替一套我们没有的流程背书。
  *
  * OIDC Core §2 对 `acr` 的说明里给了确切的写法：
@@ -65,9 +45,9 @@ export const EMAIL_VERIFIED = false;
  *   > The value "0" indicates the End-User authentication did not meet the
  *   > requirements of ISO/IEC 29115 level 1.
  *
- * 自助注册 + 未验证邮箱正是这种情况，所以发 `"0"`。
+ * 自助注册且没有实名身份核验正是这种情况，所以发 `"0"`。
  *
- * `amr: ["pwd"]` 保持不变 —— 那一条是**准确**的：确实是密码认证。
+ * 登录可能来自密码、第三方或通行密钥。未保存认证方式时省略可选的 amr。
  *
  * 什么时候能改：真的做了身份核验（或至少邮箱验证 + MFA）之后，
  * 按实际达到的等级发，并在 discovery 里声明 `acr_values_supported`。
@@ -157,12 +137,13 @@ export function buildIDTokenClaims(
 
   if (granted.includes(SCOPES.EMAIL)) {
     claims.email = user.email;
-    claims.email_verified = EMAIL_VERIFIED;
+    claims.email_verified = isEmailVerified(user.email_verified);
   }
 
   // Add authentication context
   claims.acr = ACR;
-  claims.amr = ["pwd"]; // Password authentication
+  // Sessions currently do not persist the authentication method. Omit amr
+  // instead of claiming password authentication for third-party/passkey users.
 
   return claims;
 }

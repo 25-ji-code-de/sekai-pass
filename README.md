@@ -247,10 +247,9 @@ curl https://id.nightcord.de5.net/oauth/userinfo \
 }
 ```
 
-> **`email_verified` 恒为 `false`** —— 本服务没有邮箱验证流程（注册只要求邮箱唯一，不发确认信）。
-> **不要用这里的 `email` 做账号关联**：信了未验证的邮箱，攻击者用受害者的邮箱在这里注册就能接管
-> 受害者在你那边的账号。要按邮箱关联请自己发确认信。详见
-> [OIDC 实现文档](./docs/features/oidc/implementation.md#email_verified-恒为-false)。
+> **`email_verified` 按账号的真实验证状态返回。** 存量账号默认未验证；用户可从账号设置验证邮箱。
+> 账号身份应使用 `iss + sub`，不能仅凭邮箱相同关联。首次可信第三方登录可自动关联到本站唯一、已验证的同邮箱账号。
+> 详见[邮箱验证与账号关联](./docs/EMAIL_VERIFICATION.md)。
 
 #### 4. 刷新访问令牌
 
@@ -413,6 +412,8 @@ CREATE TABLE refresh_tokens (
 | `/register` | 注册页面 |
 | `/oauth/authorize` | OAuth 授权页面 |
 
+OAuth 同意页统一使用 SPA。直接访问和站内导航加载同一套静态页面，Worker 不再逐请求拼装授权 HTML。静态页面和资源沿用 Assets 缓存；应用、用户和权限信息通过一次已认证的 API 请求获取，授权预览和同意／拒绝结果均使用 `no-store`。后端在预览和提交时校验完整请求，并生成回调 URL。
+
 ### RESTful API
 
 所有 API 端点返回 JSON 格式，HTTP 401 表示令牌过期。
@@ -431,14 +432,15 @@ CREATE TABLE refresh_tokens (
 | 方法 | 路径 | 说明 |
 |---------|------|------|
 | GET | `/api/oauth/app-info` | 获取应用信息 |
-| POST | `/api/oauth/authorize` | OAuth 授权（JSON 版本） |
+| GET | `/api/oauth/authorize` | 校验授权请求，返回应用、用户、权限和回调目标 |
+| POST | `/api/oauth/authorize` | 同意或拒绝授权，返回后端校验后的 `redirect_url` |
 
 ### 标准 OAuth 2.1
 
 | 方法 | 路径 | 说明 |
 |---------|------|------|
-| GET | `/oauth/authorize` | 授权端点（HTML） |
-| POST | `/oauth/authorize` | 授权确认处理（表单） |
+| GET | `/oauth/authorize` | 授权端点（SPA 静态入口） |
+| POST | `/oauth/authorize` | 兼容已有表单提交，共用授权校验和签发逻辑 |
 | POST | `/oauth/token` | 令牌端点 |
 | GET | `/oauth/userinfo` | 用户信息端点 |
 | POST | `/oauth/revoke` | 令牌撤销端点 |

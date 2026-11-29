@@ -6,13 +6,8 @@
 /**
  * 客户端 escapeHtml 与授权页转义覆盖率的测试。
  *
- * 授权页有**两套实现**：服务端渲染的 src/lib/html.ts，以及客户端 SPA 的
- * public/js/pages/authorize.js。两边都把不可信值插进 HTML 模板，
- * 修其中一套很容易漏掉另一套 —— 这里用静态扫描把覆盖率钉住。
- *
- * 客户端那条路径的 scope 直接来自 query string
- * （authorize.js:53 `getQueryParams().scope`），未知 scope 会以
- * `{ label: scope }` 原样进 innerHTML。
+ * 授权页统一在 public/js/pages/authorize.js。即使数据经过后端校验，
+ * 应用名、用户名、回调目标与权限名称进入 HTML 模板时仍必须转义。
  */
 
 import { test, describe } from 'node:test';
@@ -101,13 +96,13 @@ describe('客户端授权页的转义覆盖率（静态扫描）', () => {
     assert.match(source, /import\s*\{[^}]*escapeHtml[^}]*\}\s*from\s*'\.\.\/utils\.js'/);
   });
 
-  test('client_id 拼进 URL 前做了编码', () => {
-    // 不编码的话 query string 里的 & 能注入额外参数
-    assert.match(source, /client_id=\$\{encodeURIComponent\(client_id\)\}/);
+  test('授权参数使用 URLSearchParams 编码', () => {
+    assert.match(source, /new URLSearchParams\(getQueryParams\(\)\)/);
+    assert.match(source, /\/oauth\/authorize\?\$\{params\.toString\(\)\}/);
   });
 
-  test('scope 来自 query string —— 这是反射型 XSS 的入口，必须转义', () => {
-    assert.match(source, /getQueryParams\(\)\.scope/, '确认入口仍然存在');
+  test('服务端确认后的 scope 在渲染时仍然转义', () => {
+    assert.match(source, /request\.scope\.split/);
     assert.match(source, /\$\{escapeHtml\(scope\)\}/, 'scope 必须转义');
     assert.match(source, /\$\{escapeHtml\(detail\.label\)\}/, '未知 scope 会成为 label');
   });
@@ -335,29 +330,6 @@ describe('开放平台页的转义覆盖率（静态扫描）', () => {
     assert.ok(
       code.indexOf("container.innerHTML = ''") < code.indexOf('showNextSteps'),
       '清空必须在编辑分支内，不能跟在 showNextSteps 后面',
-    );
-  });
-});
-
-describe('服务端授权页的转义覆盖率（静态扫描）', () => {
-  const source = readFileSync(join(root, 'src/lib/html.ts'), 'utf8');
-  const interpolations = [...source.matchAll(/\$\{([^}]+)\}/g)].map((m) => m[1].trim());
-
-  /** 与客户端同理：这些是可信 HTML 或纯控制流。 */
-  const TRUSTED = new Set(['content', 'scopeListHtml', 'detail.icon']);
-
-  test('每个插值要么已转义，要么在可信白名单里', () => {
-    const unescaped = interpolations.filter((expr) => {
-      if (expr.startsWith('escapeHtml(')) return false;
-      if (TRUSTED.has(expr)) return false;
-      // 三元控制流：`app.state ? \`…\` : ''` —— 内部的插值会被单独匹配到
-      if (/^\w[\w.]*\s*\?/.test(expr)) return false;
-      return true;
-    });
-    assert.deepEqual(
-      unescaped,
-      [],
-      `以下插值既没转义也不在白名单里：${unescaped.join(', ')}`,
     );
   });
 });

@@ -40,7 +40,9 @@ class D1Adapter implements Adapter {
   ): Promise<[session: DatabaseSession | null, user: LuciaDatabaseUser | null]> {
     const result = await this.db
       .prepare(
-        `SELECT sessions.*, users.* FROM sessions
+        `SELECT sessions.id AS session_id, sessions.user_id, sessions.expires_at,
+                users.username, users.email, users.display_name, users.avatar_url, users.bio
+         FROM sessions
          INNER JOIN users ON sessions.user_id = users.id
          WHERE sessions.id = ?`
       )
@@ -52,7 +54,7 @@ class D1Adapter implements Adapter {
     }
 
     const session: DatabaseSession = {
-      id: result.id as string,
+      id: result.session_id as string,
       userId: result.user_id as string,
       expiresAt: new Date(result.expires_at as number),
       attributes: {}

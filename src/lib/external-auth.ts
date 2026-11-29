@@ -26,6 +26,8 @@ export type ExternalIdentity = {
   subject: string;
   email: string | null;
   emailVerified: boolean;
+  /** Provider is authoritative for this address, not merely a historical claim. */
+  emailAuthority?: boolean;
   displayName: string | null;
   avatarUrl: string | null;
 };
@@ -268,6 +270,7 @@ async function identityFromOIDC(
   const { payload } = await jwtVerify(idToken, jwks, {
     audience: clientId,
     algorithms: ["RS256"],
+    requiredClaims: ['iss', 'sub', 'aud', 'exp', 'iat', 'nonce'],
   });
   if (payload.nonce !== nonce || typeof payload.sub !== "string" || !payload.sub) {
     throw new Error("Invalid OIDC nonce or subject");
@@ -276,6 +279,10 @@ async function identityFromOIDC(
     ? payload.iss === oidc.issuer
     : typeof payload.iss === "string" && oidc.issuer.test(payload.iss);
   if (!issuerValid) throw new Error("Invalid OIDC issuer");
+  if ((Array.isArray(payload.aud) && payload.aud.length > 1 && payload.azp !== clientId)
+      || (payload.azp !== undefined && payload.azp !== clientId)) {
+    throw new Error('Invalid OIDC authorized party');
+  }
 
   const email = verifiedEmail(payload);
   return {
@@ -283,6 +290,10 @@ async function identityFromOIDC(
     subject: payload.sub,
     email: email.email,
     emailVerified: email.verified,
+    // Google explicitly warns that email_verified alone is insufficient for
+    // Google accounts using third-party email addresses without a Workspace hd.
+    emailAuthority: id === 'google' && email.verified &&
+      (!!email.email?.toLowerCase().endsWith('@gmail.com') || !!optionalString(payload.hd)),
     displayName: optionalString(payload.name)
       || optionalString(payload.preferred_username)
       || optionalString(payload.username)
@@ -312,6 +323,7 @@ async function identityFromGitHub(accessToken: string): Promise<ExternalIdentity
     subject: String(profile.id),
     email: optionalString(chosen?.email),
     emailVerified: Boolean(chosen?.verified),
+    emailAuthority: chosen?.verified === true,
     displayName: optionalString(profile.name) || optionalString(profile.login),
     avatarUrl: optionalString(profile.avatar_url),
   };

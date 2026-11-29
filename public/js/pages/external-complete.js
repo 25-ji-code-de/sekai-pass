@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHCaptcha } from '../hcaptcha.js';
-import { showError, setLoading } from '../utils.js';
+import { showError, setLoading, escapeHtml } from '../utils.js';
 import { describeError } from '../auth-errors.js';
 
 function suggestedUsername(profile) {
@@ -53,6 +53,46 @@ export async function renderExternalComplete(app, api, navigate) {
 
   document.getElementById('external-complete-loading').remove();
   const root = document.getElementById('external-profile-root');
+  if (pending.account_exists) {
+    root.innerHTML = `
+      <h1 class="external-profile-title">关联已有账号</h1>
+      <p class="verification-copy">此邮箱已对应一个 SEKAI Pass 账号。登录原账号后，确认关联 ${escapeHtml(pending.provider.name)}，以后即可直接使用它登录。</p>
+      <p class="verification-address">${escapeHtml(pending.profile.email || '')}</p>
+      <p id="link-current-account" class="verification-copy" role="status"></p>
+      <button type="button" id="link-existing-account">登录原账号</button>
+      <p class="link"><a href="/login" id="link-switch-account" hidden>切换账号</a></p>`;
+    const action = document.getElementById('link-existing-account');
+    const returnPath = '/external/complete?ticket=' + encodeURIComponent(ticket);
+    const loginPath = '/login?redirect=' + encodeURIComponent(returnPath);
+    let signedIn = false;
+    if (localStorage.getItem('token')) {
+      try {
+        const user = await api.get('/auth/me', { headers: api.getAuthHeaders() });
+        document.getElementById('link-current-account').textContent = `当前账号：${user.username} · ${user.email}`;
+        signedIn = true;
+        action.textContent = '确认关联并继续';
+        document.getElementById('link-switch-account').hidden = false;
+      } catch (error) {
+        if (error.status !== 401) { showError(error.message); action.disabled = true; return; }
+        localStorage.removeItem('token'); api.setAuthToken(null);
+      }
+    }
+    document.getElementById('link-switch-account').addEventListener('click', async (event) => {
+      event.preventDefault();
+      try { await api.post('/auth/logout', {}, { headers: api.getAuthHeaders() }); } catch {}
+      localStorage.removeItem('token'); api.setAuthToken(null); navigate(loginPath);
+    });
+    action.addEventListener('click', async () => {
+      if (!signedIn) { navigate(loginPath); return; }
+      setLoading(action, true);
+      try {
+        const result = await api.post('/auth/external/link-pending', { ticket, confirm: true }, { headers: api.getAuthHeaders() });
+        navigate(result.redirect || '/settings');
+      } catch (error) { showError(error.message || '关联失败，请重试。'); }
+      finally { setLoading(action, false); }
+    });
+    return;
+  }
   root.innerHTML = `
     <div class="external-profile-provider">
       <img class="provider-icon--${pending.provider.id}" src="${pending.provider.icon}" alt="" width="24" height="24">

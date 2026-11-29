@@ -457,13 +457,16 @@ curl -H "Authorization: Bearer $ACCESS_TOKEN" \
 
 ```bash
 # 请求无效的 scope
-curl "https://id.nightcord.de5.net/oauth/authorize?\
+curl -H "Authorization: Bearer $SESSION_TOKEN" "https://id.nightcord.de5.net/api/oauth/authorize?\
 client_id=test&\
 redirect_uri=http://localhost:3000/callback&\
 response_type=code&\
+code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&\
+code_challenge_method=S256&\
 scope=invalid_scope"
 
-# 应该返回 400 Bad Request
+# 使用有效会话、已注册应用和回调地址时，预览 API 应返回 400 Bad Request。
+# /oauth/authorize 本身只返回静态 SPA，由 SPA 展示校验错误。
 ```
 
 ## OAuth 2.1 合规性
@@ -482,5 +485,6 @@ Scope 验证功能确保了 OAuth 2.1 合规性：
 
 - `src/lib/scope.ts` - Scope 验证模块
 - `src/index.ts` - OAuth 端点
-- `src/lib/html.ts` - 授权页面
+- `src/lib/authorization.ts` - 预览和提交时共用的权限校验
+- `public/js/pages/authorize.js` - SPA 授权页面
 - `src/lib/api.ts` - API 路由

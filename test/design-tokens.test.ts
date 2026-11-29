@@ -440,7 +440,7 @@ describe('加载顺序', () => {
    * 四层必须按 primitives → contract → world 的顺序，且都排在 styles.css
    * 之前。顺序反了别名会读到空值，整页退化成浏览器默认色 —— 而且不报错。
    */
-  for (const file of ['public/index.html', 'src/lib/html.ts']) {
+  for (const file of ['public/index.html']) {
     test(file, () => {
       const html = readFileSync(join(root, file), 'utf8');
       const at = LAYERS.map((name) => {

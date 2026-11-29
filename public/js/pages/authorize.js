@@ -14,23 +14,7 @@ export async function renderAuthorize(app, api, navigate) {
 
   api.setAuthToken(token);
 
-  const params = getQueryParams();
-  const {
-    client_id,
-    redirect_uri,
-    response_type,
-    code_challenge,
-    code_challenge_method,
-    state,
-    scope,
-    nonce
-  } = params;
-
-  if (!client_id || !redirect_uri || response_type !== 'code') {
-    showError(describeError('Invalid request parameters'));
-    return;
-  }
-
+  const params = new URLSearchParams(getQueryParams());
   app.innerHTML = `
     <div class="container">
       <div class="logo">
@@ -47,24 +31,23 @@ export async function renderAuthorize(app, api, navigate) {
     </footer>
   `;
 
-  try {
-    // Get application info
-    // client_id 来自 query string，必须编码 —— 否则里面的 & 会注入额外的查询参数
-    const appInfo = await api.get(`/oauth/app-info?client_id=${encodeURIComponent(client_id)}`, {
-      headers: api.getAuthHeaders()
-    });
+  const authContent = document.getElementById('auth-content');
+  // A pending response must not replace a page reached through SPA navigation.
+  const isCurrentPage = () => app.contains(authContent);
 
-    // Get user info
-    const user = await api.get('/auth/me', {
+  try {
+    const preview = await api.get(`/oauth/authorize?${params.toString()}`, {
       headers: api.getAuthHeaders()
     });
+    if (!isCurrentPage()) return;
+
+    const { app: appInfo, user, request, redirect_target: redirectTarget } = preview;
 
     const initial = appInfo.name ? appInfo.name.charAt(0).toUpperCase() : 'A';
     const userInitial = (user.username || 'U').charAt(0).toUpperCase();
 
-    // Parse scopes to display
-    const scopeParam = getQueryParams().scope;
-    const scopes = scopeParam ? scopeParam.split(/\s+|%20|\+/) : ['profile']; 
+    // Display the scopes normalized and validated by the server.
+    const scopes = request.scope.split(/\s+/).filter(Boolean);
 
     const scopeDetails = {
       'openid': {
@@ -114,12 +97,6 @@ export async function renderAuthorize(app, api, navigate) {
       `;
     }).join('');
 
-    let redirectHost = 'Unknown';
-    try {
-        redirectHost = new URL(redirect_uri).hostname;
-    } catch(e) {}
-
-    const authContent = document.getElementById('auth-content');
     authContent.innerHTML = `
       <div class="auth-flow-container">
         
@@ -169,57 +146,48 @@ export async function renderAuthorize(app, api, navigate) {
         
         <div class="security-context">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg>
-          <span>授权后将重定向至: <strong style="color: var(--text-main);">${escapeHtml(redirectHost)}</strong></span>
+          <span>授权后将重定向至: <strong style="color: var(--text-main);">${escapeHtml(redirectTarget)}</strong></span>
         </div>
       </div>
     `;
 
     mountAvatars(authContent);
 
-    // Handle allow button
     const allowBtn = document.getElementById('allow-btn');
-    allowBtn.addEventListener('click', async () => {
-      setLoading(allowBtn, true);
+    const denyBtn = document.getElementById('deny-btn');
+    let submitting = false;
+    async function submit(action, button) {
+      if (submitting || !isCurrentPage()) return;
+      submitting = true;
+      allowBtn.disabled = true;
+      denyBtn.disabled = true;
+      setLoading(button, true);
       try {
         const response = await api.post('/oauth/authorize', {
-          client_id,
-          redirect_uri,
-          code_challenge,
-          code_challenge_method,
-          state,
-          scope,
-          nonce,
-          action: 'allow'
+          ...request,
+          action
         }, {
           headers: api.getAuthHeaders()
         });
-
-        if (response.code) {
-          const redirectUrl = new URL(redirect_uri);
-          redirectUrl.searchParams.set('code', response.code);
-          if (state) {
-            redirectUrl.searchParams.set('state', state);
-          }
-          window.location.href = redirectUrl.toString();
-        }
+        if (!isCurrentPage()) return;
+        if (!response.redirect_url) throw new Error('授权失败');
+        window.location.href = response.redirect_url;
       } catch (error) {
+        if (!isCurrentPage()) return;
         showError(describeError(error && error.message ? error : '授权失败'));
-        setLoading(allowBtn, false);
+        setLoading(button, false);
+        allowBtn.disabled = false;
+        denyBtn.disabled = false;
+        submitting = false;
       }
-    });
+    }
 
-    // Handle deny button
-    const denyBtn = document.getElementById('deny-btn');
-    denyBtn.addEventListener('click', () => {
-      const errorUrl = new URL(redirect_uri);
-      errorUrl.searchParams.set('error', 'access_denied');
-      if (state) {
-        errorUrl.searchParams.set('state', state);
-      }
-      window.location.href = errorUrl.toString();
-    });
+    allowBtn.addEventListener('click', () => submit('allow', allowBtn));
+    denyBtn.addEventListener('click', () => submit('deny', denyBtn));
 
   } catch (error) {
+    if (!isCurrentPage()) return;
+    authContent.innerHTML = '';
     showError(describeError(error && error.message ? error : '加载应用信息失败'));
   }
 }

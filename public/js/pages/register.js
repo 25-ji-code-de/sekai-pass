@@ -110,7 +110,8 @@ export function renderRegister(app, api, navigate) {
         api.setAuthToken(response.token);
         captcha.destroy();
         const params = new URLSearchParams(window.location.search);
-        navigate(params.get('redirect') || '/');
+        navigate('/verify-email?sent=' + (response.email_verification_sent ? '1' : '0')
+          + '&continue=' + encodeURIComponent(params.get('redirect') || '/'));
       }
     } catch (error) {
       showError(describeError(error && error.message ? error : '注册失败，请重试'));

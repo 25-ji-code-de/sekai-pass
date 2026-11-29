@@ -98,6 +98,8 @@ curl -X GET "https://id.nightcord.de5.net/api/oauth/app-info?client_id=YOUR_CLIE
 
 ### 5. OAuth 授权
 
+SPA 先将完整授权参数发送到已认证的 `GET /api/oauth/authorize`，获取已校验的应用、用户、权限和回调目标，再提交用户的决定：
+
 ```bash
 curl -X POST https://id.nightcord.de5.net/api/oauth/authorize \
   -H "Authorization: Bearer YOUR_TOKEN_HERE" \
@@ -105,6 +107,12 @@ curl -X POST https://id.nightcord.de5.net/api/oauth/authorize \
   -d '{
     "client_id": "your_client_id",
     "redirect_uri": "https://your-app.com/callback",
+    "response_type": "code",
+    "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+    "code_challenge_method": "S256",
+    "scope": "openid profile",
+    "nonce": "your_nonce",
+    "state": "your_state",
     "action": "allow"
   }'
 ```
@@ -113,9 +121,14 @@ curl -X POST https://id.nightcord.de5.net/api/oauth/authorize \
 ```json
 {
   "success": true,
-  "code": "authorization_code_here"
+  "code": "authorization_code_here",
+  "iss": "https://id.nightcord.de5.net",
+  "state": "your_state",
+  "redirect_url": "https://your-app.com/callback?iss=https%3A%2F%2Fid.nightcord.de5.net&state=your_state&code=authorization_code_here"
 }
 ```
+
+浏览器使用后端返回的 `redirect_url` 跳转。拒绝授权时提交 `action: "deny"`，API 返回 HTTP 200 和含 `error=access_denied`、`state`、`iss` 的已校验回调地址，不签发授权码。预览和决定的响应均禁止缓存。
 
 ### 6. 获取访问令牌（标准 OAuth）
 

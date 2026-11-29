@@ -3,12 +3,50 @@ CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
     username TEXT NOT NULL UNIQUE,
     email TEXT NOT NULL UNIQUE,
+    email_verified INTEGER NOT NULL DEFAULT 0 CHECK (email_verified IN (0, 1)),
+    email_verified_at INTEGER,
     hashed_password TEXT NOT NULL,
     display_name TEXT,
     avatar_url TEXT,
     bio TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
+);
+
+-- Sessions table
+CREATE INDEX IF NOT EXISTS idx_users_email_normalized ON users(lower(trim(email)));
+
+CREATE TABLE IF NOT EXISTS email_verifications (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    email TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS auth_rate_limits (
+    key TEXT PRIMARY KEY,
+    count INTEGER NOT NULL,
+    reset_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS auth_tickets (
+    token_hash TEXT PRIMARY KEY,
+    purpose TEXT NOT NULL,
+    browser_hash TEXT NOT NULL,
+    data TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_auth_tickets_expires ON auth_tickets(expires_at);
+
+CREATE TABLE IF NOT EXISTS external_account_recoveries (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL CHECK (provider = 'google'),
+    email TEXT NOT NULL,
+    approved_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    approved_by TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    consumed_at INTEGER,
+    consumed_subject TEXT,
+    PRIMARY KEY (user_id, provider)
 );
 
 -- Sessions table

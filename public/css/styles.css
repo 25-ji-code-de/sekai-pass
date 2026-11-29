@@ -1844,3 +1844,8 @@ input[type="url"]:valid:not(:placeholder-shown) {
     flex: 1 1 auto;
   }
 }
+/* Account email verification follows the existing auth layout and tokens. */
+.verification-actions { display: grid; gap: 12px; margin-top: 24px; }
+.verification-address { overflow-wrap: anywhere; }
+.verification-copy { line-height: 1.6; margin-bottom: 12px; }
+.verification-actions [hidden] { display: none; }

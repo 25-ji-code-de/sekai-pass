@@ -20,6 +20,7 @@ import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from 'node:sqlite';
 
 import {
   stripSqlComments,
@@ -28,6 +29,26 @@ import {
 } from "../scripts/migrate.mjs";
 
 const MIGRATIONS_DIR = join(import.meta.dirname, "..", "migrations");
+
+test('email migration preserves legacy accounts and remains repeatable', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(`CREATE TABLE users (id TEXT PRIMARY KEY, username TEXT, email TEXT, hashed_password TEXT);
+      INSERT INTO users VALUES ('legacy', 'alice', 'Alice@Example.com', 'original-hash');`);
+    const { columnAdds, idempotent } = parseMigration(readFileSync(join(MIGRATIONS_DIR, '003_email_verification.sql'), 'utf8'));
+    for (let repeat = 0; repeat < 2; repeat++) {
+      for (const sql of idempotent.filter(sql => /^CREATE TABLE/i.test(sql))) db.exec(sql);
+      const columns = new Set(db.prepare("SELECT name FROM pragma_table_info('users')").all().map(row => String(row.name)));
+      for (const add of planColumnAdds(columnAdds, new Map([['users', columns]]))) db.exec(add.sql);
+      for (const sql of idempotent.filter(sql => !/^CREATE TABLE/i.test(sql))) db.exec(sql);
+    }
+    const user = db.prepare('SELECT * FROM users').get()!;
+    assert.equal(user.hashed_password, 'original-hash');
+    assert.equal(user.email_verified, 0);
+    assert.equal(user.email_verified_at, null);
+    assert.equal(user.email, 'Alice@Example.com');
+  } finally { db.close(); }
+});
 
 describe("stripSqlComments", () => {
   test("去掉整行注释", () => {

@@ -8,6 +8,7 @@ import { renderSettings } from './pages/settings.js';
 import { renderApps } from './pages/apps.js';
 import { renderExternalComplete } from './pages/external-complete.js';
 import { renderAbout } from './pages/about.js';
+import { renderVerifyEmail } from './pages/verify-email.js';
 
 const api = new APIClient('/api');
 const app = document.getElementById('app');
@@ -38,6 +39,7 @@ const routes = {
   '/login': renderLogin,
   '/register': renderRegister,
   '/external/complete': renderExternalComplete,
+  '/verify-email': renderVerifyEmail,
   '/about': renderAbout,
   '/settings': renderSettings,
   '/apps': renderApps,
@@ -45,7 +47,10 @@ const routes = {
 };
 
 function navigate(path) {
-  window.history.pushState({}, '', path);
+  let target;
+  try { target = new URL(path, window.location.origin); } catch { target = new URL('/', window.location.origin); }
+  if (target.origin !== window.location.origin || target.pathname.startsWith('/api/')) target = new URL('/', window.location.origin);
+  window.history.pushState({}, '', target.pathname + target.search + target.hash);
   render();
 }
 
@@ -55,7 +60,7 @@ function render() {
 
   // Check authentication for protected routes
   const token = localStorage.getItem('token');
-  const publicRoutes = ['/login', '/register', '/external/complete', '/about'];
+  const publicRoutes = ['/login', '/register', '/external/complete', '/verify-email', '/about'];
 
   // Google and other identity providers need a public homepage describing the
   // service. OAuth redirect parameters still take the normal login path.
@@ -69,15 +74,24 @@ function render() {
     const params = new URLSearchParams(window.location.search);
     const redirect = params.get('redirect');
 
-    if (redirect) {
+    if (redirect && (path === '/' || path === '/login' || path === '/register')) {
+      let target;
+      try { target = new URL(redirect, window.location.origin); } catch { target = null; }
+      if (!target || target.origin !== window.location.origin || target.pathname.startsWith('/api/')
+        || target.pathname === '/login' || target.pathname === '/register'
+        || (target.pathname === '/' && target.searchParams.has('redirect'))) {
+        window.history.replaceState({}, '', '/');
+        renderDashboard(app, api, navigate);
+        return;
+      }
       // Redirect to the specified path
-      window.history.pushState({}, '', redirect);
+      window.history.pushState({}, '', target.pathname + target.search + target.hash);
       render();
       return;
     }
 
     // If on public routes, redirect to dashboard
-    if (publicRoutes.includes(path)) {
+    if (path === '/login' || path === '/register' || path === '/about') {
       window.history.pushState({}, '', '/');
       renderDashboard(app, api, navigate);
       return;

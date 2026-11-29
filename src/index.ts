@@ -18,12 +18,12 @@ import { Hono } from "hono";
 import { getCookie, setCookie } from "hono/cookie";
 import { cors } from "hono/cors";
 import { initializeLucia } from "./lib/auth.ts";
-import { generateId } from "./lib/password.ts";
-import { verifyPKCE, validateCodeChallenge, validateCodeVerifier } from "./lib/pkce.ts";
+import { verifyPKCE, validateCodeVerifier } from "./lib/pkce.ts";
 import { issueTokens, validateAccessToken, refreshAccessToken, revokeRefreshToken, revokeAllUserTokens } from "./lib/tokens.ts";
-import { validateScopeParameter, formatScopes, filterUserData, SCOPES, hasScopes } from "./lib/scope.ts";
+import { filterUserData, SCOPES, hasScopes } from "./lib/scope.ts";
 import { isOIDCRequest } from "./lib/oidc-scope.ts";
-import { generateIDToken, EMAIL_VERIFIED } from "./lib/id-token.ts";
+import { generateIDToken } from "./lib/id-token.ts";
+import { isEmailVerified, type EmailBindings } from './lib/email-verification.ts';
 import {
   generateOIDCMetadata,
   generateAuthorizationServerMetadata
@@ -32,11 +32,11 @@ import { getOrCreatePublicKeys, checkAndRotateKeys } from "./lib/keys.ts";
 import { bearerChallenge } from "./lib/bearer-challenge.ts";
 import { revokeToken } from "./lib/revoke.ts";
 import { authenticateClient } from "./lib/client-auth.ts";
-import * as html from "./lib/html.ts";
+import { prepareAuthorization, completeAuthorization } from "./lib/authorization.ts";
 import { apiRouter } from "./lib/api.ts";
 import type { ExternalAuthEnv } from "./lib/external-auth.ts";
 
-type Bindings = ExternalAuthEnv & {
+type Bindings = ExternalAuthEnv & Partial<EmailBindings> & {
   DB: D1Database;
   KV: KVNamespace;
   TURNSTILE_SECRET_KEY: string;
@@ -89,25 +89,6 @@ function enforceHTTPS(c: any): Response | null {
     }, 400);
   }
   return null;
-}
-
-/**
- * Parse redirect URIs from database (supports both JSON array and comma-separated string)
- * Handles legacy comma-separated format and modern JSON array format
- */
-function parseRedirectUris(redirectUris: string): string[] {
-  try {
-    // Try parsing as JSON array first
-    const parsed = JSON.parse(redirectUris);
-    if (Array.isArray(parsed)) {
-      return parsed;
-    }
-    // If it's a JSON string (not array), treat as single URI
-    return [String(parsed)];
-  } catch {
-    // Fallback to comma-separated format
-    return redirectUris.split(',').map(uri => uri.trim()).filter(uri => uri.length > 0);
-  }
 }
 
 /**
@@ -211,36 +192,8 @@ app.use("/.well-known/*", cors({
 // Mount API router
 app.route("/api", apiRouter);
 
-// Middleware to get current user (for traditional OAuth flow)
-app.use("/oauth/*", async (c, next) => {
-  const lucia = initializeLucia(c.env.DB);
-  const sessionId = getCookie(c, lucia.sessionCookieName);
-
-  if (!sessionId) {
-    c.set("user", null);
-    c.set("session", null);
-    return next();
-  }
-
-  const { session, user } = await lucia.validateSession(sessionId);
-
-  if (session && session.fresh) {
-    const sessionCookie = lucia.createSessionCookie(session.id);
-    setCookie(c, sessionCookie.name, sessionCookie.value, sessionCookie.attributes);
-  }
-
-  if (!session) {
-    const sessionCookie = lucia.createBlankSessionCookie();
-    setCookie(c, sessionCookie.name, sessionCookie.value, sessionCookie.attributes);
-  }
-
-  c.set("user", user);
-  c.set("session", session);
-  await next();
-});
-
 // ============================================
-// Traditional OAuth 2.0 Endpoints (保留用于第三方接入)
+// OAuth / OpenID Connect protocol endpoints
 // ============================================
 
 // OAuth Discovery Endpoint (RFC 8414)
@@ -272,181 +225,45 @@ app.get("/.well-known/jwks.json", async (c) => {
   });
 });
 
-// OAuth authorization endpoint (traditional flow with HTML)
+// Direct visits and reloads use the same static SPA as client-side navigation.
 app.get("/oauth/authorize", async (c) => {
-  // OAuth 2.1: Enforce HTTPS (except for loopback)
   const httpsError = enforceHTTPS(c);
   if (httpsError) return httpsError;
-
-  const user = c.get("user");
-
-  if (!user) {
-    const params = new URLSearchParams(c.req.query());
-    const redirectPath = `/oauth/authorize?${params.toString()}`;
-    return c.redirect(`/login?redirect=${encodeURIComponent(redirectPath)}`);
-  }
-
-  const clientId = c.req.query("client_id");
-  const redirectUri = c.req.query("redirect_uri");
-  const responseType = c.req.query("response_type");
-  const codeChallenge = c.req.query("code_challenge");
-  const codeChallengeMethod = c.req.query("code_challenge_method") || "S256";
-  const state = c.req.query("state");
-  const scopeParam = c.req.query("scope");
-  const nonce = c.req.query("nonce");
-
-  if (!clientId || !redirectUri || responseType !== "code") {
-    return c.text("Invalid request", 400);
-  }
-
-  // OAuth 2.1: PKCE is mandatory for all clients
-  if (!codeChallenge) {
-    return c.text("code_challenge is required (PKCE mandatory)", 400);
-  }
-
-  // OAuth 2.1: Only S256 method is allowed
-  if (codeChallengeMethod !== "S256") {
-    return c.text("Only S256 code_challenge_method is supported", 400);
-  }
-
-  if (!validateCodeChallenge(codeChallenge, codeChallengeMethod)) {
-    return c.text("Invalid code_challenge", 400);
-  }
-
-  // Validate scope parameter
-  const scopeValidation = validateScopeParameter(scopeParam);
-  if (!scopeValidation.valid) {
-    return c.text(scopeValidation.error || "Invalid scope", 400);
-  }
-  const requestedScopes = scopeValidation.scopes;
-
-  const app = await c.env.DB.prepare(
-    "SELECT * FROM applications WHERE client_id = ?"
-  ).bind(clientId).first();
-
-  if (!app) {
-    return c.text("Invalid client", 400);
-  }
-
-  const allowedUris = parseRedirectUris(app.redirect_uris as string);
-  if (!allowedUris.includes(redirectUri)) {
-    return c.text("Invalid redirect URI", 400);
-  }
-
-  // OAuth 2.1: redirect_uri must use HTTPS (except loopback)
-  if (redirectUri.startsWith('http:') && !isLoopback(redirectUri)) {
-    return c.text("redirect_uri must use HTTPS", 400);
-  }
-
-  return c.html(html.authorizePage(
-    {
-      name: app.name,
-      client_id: clientId,
-      redirect_uri: redirectUri,
-      code_challenge: codeChallenge,
-      code_challenge_method: codeChallengeMethod,
-      state: state,
-      scope: formatScopes(requestedScopes),
-      nonce: nonce
-    },
-    user
-  ));
+  const url = new URL(c.req.url);
+  url.pathname = "/index.html";
+  return c.env.ASSETS.fetch(new Request(url.toString(), c.req.raw));
 });
 
-// OAuth authorization handler (traditional flow)
+// Compatibility for existing form submissions; shares validation and issuance
+// with the SPA JSON API, without maintaining another HTML page.
 app.post("/oauth/authorize", async (c) => {
-  // OAuth 2.1: Enforce HTTPS (except for loopback)
   const httpsError = enforceHTTPS(c);
   if (httpsError) return httpsError;
-
-  const user = c.get("user");
-
+  c.header("Cache-Control", "no-store");
+  c.header("CDN-Cache-Control", "no-store");
+  const form = Object.fromEntries(await c.req.formData());
+  const lucia = initializeLucia(c.env.DB);
+  const sessionId = getCookie(c, lucia.sessionCookieName);
+  const { user, session } = sessionId
+    ? await lucia.validateSession(sessionId)
+    : { user: null, session: null };
   if (!user) {
-    return c.redirect("/login");
+    const params = new URLSearchParams({ response_type: "code" });
+    for (const key of ["client_id", "redirect_uri", "code_challenge", "code_challenge_method", "state", "scope", "nonce"]) {
+      if (typeof form[key] === "string") params.set(key, form[key]);
+    }
+    const path = "/oauth/authorize?" + params.toString();
+    return c.redirect("/login?redirect=" + encodeURIComponent(path));
   }
-
-  try {
-    const formData = await c.req.formData();
-    const action = formData.get("action")?.toString();
-    const clientId = formData.get("client_id")?.toString();
-    const redirectUri = formData.get("redirect_uri")?.toString();
-    const codeChallenge = formData.get("code_challenge")?.toString() || null;
-    const codeChallengeMethod = formData.get("code_challenge_method")?.toString() || null;
-    const state = formData.get("state")?.toString() || null;
-    const scopeParam = formData.get("scope")?.toString() || null;
-    const nonce = formData.get("nonce")?.toString() || null;
-
-    if (!clientId || !redirectUri) {
-      return c.text("Invalid request", 400);
-    }
-
-    // Re-validate redirect_uri against registered URIs (form data can be tampered)
-    const postApp = await c.env.DB.prepare(
-      "SELECT redirect_uris FROM applications WHERE client_id = ?"
-    ).bind(clientId).first();
-
-    if (!postApp) {
-      return c.text("Invalid client", 400);
-    }
-
-    const postAllowedUris = parseRedirectUris(postApp.redirect_uris as string);
-    if (!postAllowedUris.includes(redirectUri)) {
-      return c.text("Invalid redirect URI", 400);
-    }
-
-    if (action === "deny") {
-      const errorUrl = new URL(redirectUri);
-      errorUrl.searchParams.set("error", "access_denied");
-      if (state) {
-        errorUrl.searchParams.set("state", state);
-      }
-      return c.redirect(errorUrl.toString());
-    }
-
-    // Validate and parse scope
-    const scopeValidation = validateScopeParameter(scopeParam);
-    if (!scopeValidation.valid) {
-      return c.text(scopeValidation.error || "Invalid scope", 400);
-    }
-    const scope = formatScopes(scopeValidation.scopes);
-
-    const code = generateId(32);
-    const expiresAt = Date.now() + 10 * 60 * 1000; // 10 minutes
-    const createdAt = Date.now();
-    const authTime = Date.now();
-
-    await c.env.DB.prepare(
-      "INSERT INTO auth_codes (code, user_id, client_id, redirect_uri, expires_at, created_at, code_challenge, code_challenge_method, state, scope) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-    ).bind(code, user.id, clientId, redirectUri, expiresAt, createdAt, codeChallenge, codeChallengeMethod, state, scope).run();
-
-    // Store OIDC auth data if this is an OIDC request
-    if (isOIDCRequest(scope)) {
-      await c.env.DB.prepare(
-        "INSERT INTO oidc_auth_data (code, nonce, auth_time) VALUES (?, ?, ?)"
-      ).bind(code, nonce, authTime).run();
-
-      // Update user's last_auth_time (optional, ignore if column doesn't exist)
-      try {
-        await c.env.DB.prepare(
-          "UPDATE users SET last_auth_time = ? WHERE id = ?"
-        ).bind(authTime, user.id).run();
-      } catch (error) {
-        // Ignore error if last_auth_time column doesn't exist
-      }
-    }
-
-    const successUrl = new URL(redirectUri);
-    successUrl.searchParams.set("code", code);
-    // OAuth 2.1: Include issuer parameter to prevent mix-up attacks
-    successUrl.searchParams.set("iss", new URL(c.req.url).origin);
-    if (state) {
-      successUrl.searchParams.set("state", state);
-    }
-    return c.redirect(successUrl.toString());
-  } catch (error) {
-    console.error("OAuth authorize error:", error);
-    return c.text("Internal Server Error", 500);
+  if (session?.fresh) {
+    const cookie = lucia.createSessionCookie(session.id);
+    setCookie(c, cookie.name, cookie.value, cookie.attributes);
   }
+  if (form.action !== "allow" && form.action !== "deny") return c.text("Invalid action", 400);
+  const prepared = await prepareAuthorization(c.env.DB, form);
+  if ('error' in prepared) return c.text(prepared.error, prepared.status);
+  const result = await completeAuthorization(c.env.DB, user.id, prepared.request, new URL(c.req.url).origin, form.action);
+  return c.redirect(result.redirect_url);
 });
 
 // OAuth token endpoint (OAuth 2.1 with refresh tokens)
@@ -677,7 +494,7 @@ app.get("/oauth/userinfo", async (c) => {
 
   // Get user info
   const user = await c.env.DB.prepare(
-    "SELECT id, username, email, display_name, avatar_url, bio FROM users WHERE id = ?"
+    "SELECT id, username, email, email_verified, display_name, avatar_url, bio FROM users WHERE id = ?"
   ).bind(tokenInfo.userId).first();
 
   if (!user) {
@@ -711,9 +528,7 @@ app.get("/oauth/userinfo", async (c) => {
 
   if (hasScopes(tokenInfo.scope, [SCOPES.EMAIL])) {
     userInfo.email = user.email;
-    // 与 ID Token 用同一个常量 —— 两处发不一样的值会让接入方无所适从，
-    // 而且这种不一致没有任何东西会报错。理由见 EMAIL_VERIFIED 的注释。
-    userInfo.email_verified = EMAIL_VERIFIED;
+    userInfo.email_verified = isEmailVerified(user.email_verified);
   }
 
   // OAuth 2.1: Responses with sensitive data must include Cache-Control: no-store
@@ -802,6 +617,12 @@ app.get("*", async (c) => {
 export default {
   fetch: app.fetch,
   async scheduled(event: ScheduledEvent, env: Bindings, ctx: ExecutionContext) {
+    const now = Date.now();
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM email_verifications WHERE expires_at <= ?').bind(now),
+      env.DB.prepare('DELETE FROM auth_tickets WHERE expires_at <= ?').bind(now),
+      env.DB.prepare('DELETE FROM auth_rate_limits WHERE reset_at <= ?').bind(now),
+    ]);
     await checkAndRotateKeys(env.DB, env.KV, env.KEY_ENCRYPTION_SECRET);
   }
 };

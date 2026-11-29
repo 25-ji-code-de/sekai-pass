@@ -142,16 +142,16 @@ def callback():
 ### 使用 State 参数测试
 
 ```bash
-# 1. 使用 state 开始授权
+# 1. 查看使用 state 的授权入口；在浏览器中打开该 URL 以登录并确认授权
 curl -i "https://id.nightcord.de5.net/oauth/authorize?\
 client_id=test_client&\
 redirect_uri=https://example.com/callback&\
 response_type=code&\
-code_challenge=test_challenge&\
+code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&\
 code_challenge_method=S256&\
 state=test_state_12345"
 
-# 2. 验证重定向包含 state
+# 2. 用户在 SPA 中确认后，验证回调包含 state（curl GET 只返回静态页面）
 # 预期：https://example.com/callback?code=xxx&state=test_state_12345
 ```
 
@@ -173,5 +173,5 @@ state=test_state_12345"
 - `schema.sql` - 包含 state 列的数据库架构
 - `src/index.ts` - 授权端点实现
 - `src/lib/api.ts` - API 授权端点
-- `src/lib/html.ts` - HTML 表单模板
-- `public/js/pages/authorize.js` - 前端授权处理器
+- `src/lib/authorization.ts` - 共用的请求校验、授权码签发和回调 URL 构造
+- `public/js/pages/authorize.js` - SPA 授权页，通过 API 预览和提交，保留 state、scope 和 nonce

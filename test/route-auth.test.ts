@@ -60,12 +60,12 @@ const PUBLIC = new Map<string, string>([
   ["GET /.well-known/jwks.json", "公钥，要求公开"],
   ["POST /oauth/token", "用 PKCE / private_key_jwt 认证客户端，不是会话"],
   ["POST /oauth/revoke", "RFC 7009：凭 token 本身认证"],
+  ["src/index.ts GET /oauth/authorize", "公开的 SPA 静态入口；授权数据由受保护的 API 返回"],
   ["GET *", "静态资源兜底"],
 ]);
 
 /** 靠重定向到登录页而不是 401 的路由 —— 也算鉴权。 */
 const REDIRECTS_TO_LOGIN = new Set([
-  "GET /oauth/authorize",
   "POST /oauth/authorize",
 ]);
 
@@ -107,7 +107,8 @@ const ALL = [...routes("src/lib/api.ts"), ...routes("src/index.ts")];
 /** 这条 handler 有没有拦住未登录的人。 */
 function isGuarded(r: Route): boolean {
   const sessionCheck =
-    /requireUser\(c\)/.test(r.body) || /c\.get\(["']user["']\)/.test(r.body);
+    /requireUser\(c\)/.test(r.body) || /c\.get\(["']user["']\)/.test(r.body) ||
+    (/lucia\.validateSession\(sessionId\)/.test(r.body) && /if \(!user\)/.test(r.body));
   const rejects = /401/.test(r.body) || REDIRECTS_TO_LOGIN.has(r.key);
   if (sessionCheck && rejects) return true;
 
@@ -128,7 +129,7 @@ describe("每条路由要么鉴权，要么明确公开", () => {
   });
 
   test("没有既不鉴权又不在公开清单里的路由", () => {
-    const orphans = ALL.filter((r) => !isGuarded(r) && !PUBLIC.has(r.key)).map(
+    const orphans = ALL.filter((r) => !isGuarded(r) && !PUBLIC.has(r.key) && !PUBLIC.has(`${r.file} ${r.key}`)).map(
       (r) => `${r.key}   (${r.file}:${r.line})`,
     );
     assert.deepEqual(
@@ -142,7 +143,7 @@ describe("每条路由要么鉴权，要么明确公开", () => {
   });
 
   test("公开清单里没有已经不存在的路由（清单不会慢慢变成谎言）", () => {
-    const keys = new Set(ALL.map((r) => r.key));
+    const keys = new Set(ALL.flatMap((r) => [r.key, `${r.file} ${r.key}`]));
     const stale = [...PUBLIC.keys()].filter((k) => !keys.has(k));
     assert.deepEqual(stale, [], `PUBLIC 里这些路由已经不存在，删掉：${stale.join(", ")}`);
   });
@@ -198,6 +199,13 @@ describe("每条路由要么鉴权，要么明确公开", () => {
       const r = byKey.get(key);
       assert.ok(r, `找不到路由 ${key}`);
       assert.equal(isGuarded(r!), false, `${key} 本该被判为未鉴权（它在公开清单里）`);
+    }
+  });
+
+  test('公开的页面入口不会把同名授权 API 也列为公开', () => {
+    for (const route of ALL.filter(r => r.key === 'GET /oauth/authorize')) {
+      assert.equal(isGuarded(route), route.file === 'src/lib/api.ts');
+      assert.equal(PUBLIC.has(`${route.file} ${route.key}`), route.file === 'src/index.ts');
     }
   });
 });

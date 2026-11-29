@@ -10,6 +10,8 @@ PKCE（Proof Key for Code Exchange，代码交换证明密钥）对 SEKAI Pass �
 
 **GET /oauth/authorize**
 
+该地址加载静态 SPA。SPA 通过已认证的 `GET /api/oauth/authorize` 校验授权参数，再通过 `POST /api/oauth/authorize` 提交决定；预览和提交共用 PKCE 校验。
+
 需要 `code_challenge` 参数：
 
 ```http
@@ -22,10 +24,12 @@ GET /oauth/authorize?
   state=random_state
 ```
 
-**错误响应**（如果缺少 code_challenge）：
+**授权预览 API 的错误响应**（已登录但缺少 code_challenge）：
 ```
 HTTP/1.1 400 Bad Request
-code_challenge is required (PKCE mandatory)
+Content-Type: application/json
+
+{"error":"Missing code_challenge"}
 ```
 
 ### 2. 令牌端点
@@ -203,7 +207,7 @@ echo "Code Verifier: $CODE_VERIFIER"
 CODE_CHALLENGE=$(echo -n "$CODE_VERIFIER" | openssl dgst -sha256 -binary | base64 | tr -d '=' | tr '+/' '-_')
 echo "Code Challenge: $CODE_CHALLENGE"
 
-# 3. 测试授权（将重定向到登录）
+# 3. 查看授权入口（返回 SPA；在浏览器打开后登录并确认授权）
 curl -i "https://id.nightcord.de5.net/oauth/authorize?\
 client_id=test_client&\
 redirect_uri=https://example.com/callback&\
@@ -226,11 +230,11 @@ curl -X POST https://id.nightcord.de5.net/oauth/token \
 
 ```bash
 # 测试缺少 code_challenge
-curl -i "https://id.nightcord.de5.net/oauth/authorize?\
+curl -i -H "Authorization: Bearer $SESSION_TOKEN" "https://id.nightcord.de5.net/api/oauth/authorize?\
 client_id=test_client&\
 redirect_uri=https://example.com/callback&\
 response_type=code"
-# 预期：400 Bad Request - code_challenge is required
+# 预期：400 Bad Request - Missing code_challenge（SESSION_TOKEN 为本站登录会话）
 
 # 测试缺少 code_verifier
 curl -X POST https://id.nightcord.de5.net/oauth/token \

@@ -7,7 +7,33 @@ import {
   listEnabledExternalProviders,
   sanitizeExternalLoginRedirect,
   sanitizeInternalRedirect,
+  resolveExternalIdentity,
 } from "../src/lib/external-auth.ts";
+import { generateKeyPair, exportJWK, SignJWT } from 'jose';
+
+test('OIDC email authority follows Google guidance and rejects invalid token claims', async t => {
+  const { privateKey, publicKey } = await generateKeyPair('RS256');
+  const publicJwk = { ...await exportJWK(publicKey), kid: 'test-key', alg: 'RS256' };
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ keys: [publicJwk] }));
+  const now = Math.floor(Date.now() / 1000);
+  const base = { iss: 'https://accounts.google.com', sub: 'subject', aud: 'client', exp: now + 300, iat: now, nonce: 'nonce', email: 'alice@gmail.com', email_verified: true };
+  async function resolve(overrides: Record<string, unknown> = {}) {
+    const payload = { ...base, ...overrides };
+    for (const key of Object.keys(payload)) if (payload[key] === undefined) delete payload[key];
+    const token = await new SignJWT(payload).setProtectedHeader({ alg: 'RS256', kid: 'test-key' }).sign(privateKey);
+    return resolveExternalIdentity({ GOOGLE_CLIENT_ID: 'client' }, 'google', 'unused', token, 'nonce');
+  }
+  assert.equal((await resolve()).emailAuthority, true);
+  assert.equal((await resolve({ email: 'alice@company.com', hd: 'company.com' })).emailAuthority, true);
+  assert.equal((await resolve({ email: 'alice@company.com' })).emailAuthority, false);
+  assert.equal((await resolve({ email_verified: 'true' })).emailAuthority, false);
+  for (const overrides of [
+    { exp: undefined }, { exp: now - 1 }, { iat: undefined }, { iss: 'https://attacker.example' },
+    { aud: 'other-client' }, { nonce: 'wrong' }, { sub: '' }, { azp: 'other-client' },
+    { aud: ['client', 'other-client'], azp: undefined },
+  ]) await assert.rejects(resolve(overrides));
+  assert.equal((await resolve({ aud: ['client', 'other-client'], azp: 'client' })).subject, 'subject');
+});
 
 describe("external auth provider registry", () => {
   test("only providers with both credentials are public", () => {

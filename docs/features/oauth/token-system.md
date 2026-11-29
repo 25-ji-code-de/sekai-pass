@@ -581,8 +581,9 @@ test('refreshAccessToken should rotate tokens', async () => {
 ### 集成测试
 
 ```bash
-# 1. 获取授权码
-CODE=$(curl -s "https://id.nightcord.de5.net/oauth/authorize?..." | grep -o 'code=[^&]*' | cut -d= -f2)
+# 1. 在浏览器中打开完整的 /oauth/authorize URL，登录并确认授权，
+#    从应用回调 URL 读取 code；直接 curl 该入口只会得到静态 SPA。
+CODE="从回调获得的授权码"
 
 # 2. 交换令牌
 TOKENS=$(curl -s -X POST https://id.nightcord.de5.net/oauth/token \

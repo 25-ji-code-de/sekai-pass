@@ -224,12 +224,9 @@ Response:
 }
 ```
 
-> **`email_verified` is always `false`** — this service has no email verification flow
-> (registration only requires the address to be unique; no confirmation mail is sent).
-> **Do not use this `email` for account linking**: if you trust an unverified address,
-> anyone can register here with a victim's email and take over that victim's account on
-> *your* side. If you want to link by email, send your own confirmation mail. See the
-> [OIDC implementation notes](./docs/features/oidc/implementation.md#email_verified-恒为-false).
+> **`email_verified` reflects stored verification evidence.** Existing accounts default to unverified; users can verify their address in account settings.
+> Use `iss + sub` as the identity. A matching email alone is insufficient for linking. Trusted provider email can link to a unique, already verified local account.
+> See [email verification and account linking](./docs/EMAIL_VERIFICATION.md).
 
 #### 4. Refresh Access Token
 
@@ -307,7 +304,9 @@ ID Token is a JWT containing user information：
 | `/` | Dashboard (Login Required) |
 | `/login` | Login |
 | `/register` | Register |
-| `/oauth/authorize` | OAuth Authentication |
+| `/oauth/authorize` | OAuth consent |
+
+OAuth consent uses the SPA for both direct visits and client navigation. The Worker serves static assets without rendering consent HTML per request. The shell and assets retain Assets caching; one authenticated API request returns the application, user and permissions. Consent previews and decisions use `no-store`. The backend validates the full request at preview and submission, then constructs the callback URL.
 
 ### RESTful API（New）
 
@@ -327,14 +326,15 @@ JSON is the response format of all API Endpoint. HTTP 401 indicates an expired t
 | Method | Path | Description |
 |---------|------|------|
 | GET | `/api/oauth/app-info` | Application information|
-| POST | `/api/oauth/authorize` | OAuth authorize (JSON) |
+| GET | `/api/oauth/authorize` | Validate the request and return consent details |
+| POST | `/api/oauth/authorize` | Allow or deny consent and return a validated `redirect_url` |
 
 ### OAuth 2.1
 
 | Method | Path | Description |
 |---------|------|------|
-| GET | `/oauth/authorize` | Authorization(HTML) |
-| POST | `/oauth/authorize` | Authorization Processing(Lists) |
+| GET | `/oauth/authorize` | Authorization (static SPA entry) |
+| POST | `/oauth/authorize` | Legacy form compatibility using shared validation and issuance |
 | POST | `/oauth/token` | Token |
 | GET | `/oauth/userinfo` | User Information |
 | POST | `/oauth/revoke` | Token Revoke |

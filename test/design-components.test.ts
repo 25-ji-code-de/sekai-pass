@@ -19,12 +19,10 @@ describe('SEKAI Design auth layout', () => {
     });
   }
 
-  test('both authorize renderers consume upstream component classes', () => {
-    for (const file of ['public/js/pages/authorize.js', 'src/lib/html.ts']) {
-      const source = read(file);
-      for (const className of ['sekai-connection', 'sekai-entity', 'sekai-flow', 'sekai-connection__badge']) {
-        assert.match(source, new RegExp(`\\b${className}\\b`), `${file} does not use ${className}`);
-      }
+  test('the consent page consumes upstream component classes', () => {
+    const source = read('public/js/pages/authorize.js');
+    for (const className of ['sekai-connection', 'sekai-entity', 'sekai-flow', 'sekai-connection__badge']) {
+      assert.match(source, new RegExp(`\\b${className}\\b`), `consent page does not use ${className}`);
     }
   });
 

@@ -30,7 +30,7 @@ export async function renderSettings(app, api, navigate) {
       <div id="error-message" class="error" style="display: none;"></div>
       <div id="success-message" class="success" style="display: none;"></div>
       <p id="email-verification-status" role="status"></p>
-      <p><a href="/verify-email" id="verify-email-link" class="btn-link" hidden>验证邮箱</a></p>
+      <p><a href="/verify-email" id="verify-email-link" class="btn-link" hidden>验证电子邮箱地址</a></p>
 
       <div class="settings-profile-section">
         <div class="avatar-preview" id="avatar-preview-box">
@@ -376,7 +376,7 @@ export async function renderSettings(app, api, navigate) {
       headers: api.getAuthHeaders()
     });
     currentUser = user;
-    document.getElementById('email-verification-status').textContent = user.email_verified ? '邮箱已验证' : '邮箱尚未验证';
+    document.getElementById('email-verification-status').textContent = user.email_verified ? '电子邮箱已验证' : '电子邮箱尚未验证';
     document.getElementById('verify-email-link').hidden = user.email_verified;
     document.getElementById('verify-email-link').addEventListener('click', (event) => {
       event.preventDefault(); navigate('/verify-email');

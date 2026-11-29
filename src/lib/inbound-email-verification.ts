@@ -11,19 +11,19 @@ const SUBJECT_PREFIX = 'SEKAI-PASS-VERIFY ';
 async function account(db: D1Database, userId: string) {
   const user = await db.prepare('SELECT email, email_verified FROM users WHERE id = ?')
     .bind(userId).first<{ email: string; email_verified: number }>();
-  if (!user) throw new EmailVerificationError('账号不存在。', 400);
+  if (!user) throw new EmailVerificationError('账户不存在。', 400);
   return user;
 }
 
 export async function startInboundVerification(env: InboundEnv, userId: string, sessionId: string, ip: string) {
   const recipient = normalizeEmail(env.EMAIL_VERIFY_INBOX);
-  if (!recipient) throw new EmailVerificationError('通过发信验证暂不可用，请稍后重试。', 503);
+  if (!recipient) throw new EmailVerificationError('电子邮件验证功能暂时不可用。请稍后再试。', 503);
   const user = await account(env.DB, userId);
   if (isEmailVerified(user.email_verified)) return { verified: true as const };
   const email = normalizeEmail(user.email);
   const duplicates = await env.DB.prepare('SELECT COUNT(*) AS n FROM users WHERE lower(trim(email)) = ?')
     .bind(email).first<{ n: number }>();
-  if (!email || duplicates?.n !== 1) throw new EmailVerificationError('该邮箱无法用于验证，请联系管理员处理。', 409);
+  if (!email || duplicates?.n !== 1) throw new EmailVerificationError('此电子邮件地址无法用于验证。请联系管理员寻求帮助。', 409);
   const now = Date.now();
   const token = randomOAuthValue();
   const tokenHash = await hashAuthValue(token);
@@ -42,7 +42,7 @@ export async function startInboundVerification(env: InboundEnv, userId: string, 
     throw error;
   }
   return { verified: false as const, token, recipient, subject: SUBJECT_PREFIX + token,
-    body: '这封邮件由我主动发送，用于验证我的 SEKAI Pass 账号邮箱。', expires_at: now + EMAIL_VERIFICATION_TTL };
+    body: '此邮件由本人发送，旨在验证我的 SEKAI Pass 账户电子邮箱地址。', expires_at: now + EMAIL_VERIFICATION_TTL };
 }
 
 export async function inboundVerificationStatus(env: InboundEnv, userId: string, sessionId: string) {
@@ -57,8 +57,8 @@ export async function inboundVerificationStatus(env: InboundEnv, userId: string,
 }
 
 export async function confirmInboundVerification(env: InboundEnv, userId: string, sessionId: string, token: unknown) {
-  if (!normalizeEmail(env.EMAIL_VERIFY_INBOX)) throw new EmailVerificationError('通过发信验证暂不可用。', 503);
-  if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token)) throw new EmailVerificationError('验证请求无效，请重新生成。', 400);
+  if (!normalizeEmail(env.EMAIL_VERIFY_INBOX)) throw new EmailVerificationError('电子邮件验证功能暂时不可用。', 503);
+  if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token)) throw new EmailVerificationError('验证请求无效。请重新生成。', 400);
   const tokenHash = await hashAuthValue(token);
   const sessionHash = await hashAuthValue(sessionId);
   const now = Date.now();
@@ -75,7 +75,7 @@ export async function confirmInboundVerification(env: InboundEnv, userId: string
     env.DB.prepare('DELETE FROM email_verifications WHERE user_id = ? AND EXISTS (SELECT 1 FROM users WHERE id = ? AND email_verified = 1)')
       .bind(userId, userId),
   ]);
-  if (results[0].meta.changes !== 1) throw new EmailVerificationError('尚未收到符合要求的邮件，或验证请求已失效。请确认发件邮箱，并在发起验证的浏览器中重试。', 400);
+  if (results[0].meta.changes !== 1) throw new EmailVerificationError('未收到符合要求的电子邮件，或者验证请求已过期。请检查所使用的电子邮件地址，并尝试在发起验证时所用的同一浏览器中重新操作。', 400);
 }
 
 // Cloudflare prepends its own Authentication-Results. Headers may concatenate
@@ -171,7 +171,7 @@ async function boundedRaw(message: ForwardableEmailMessage) {
 export async function receiveVerificationEmail(message: ForwardableEmailMessage, env: InboundEnv): Promise<void> {
   const reject = (reason: string) => {
     console.warn(JSON.stringify({ event: 'inbound_verification_rejected', reason }));
-    message.setReject('Unable to accept this verification email. Please use the instructions on the SEKAI Pass verification page.');
+    message.setReject('无法接受此验证邮件。请按照 SEKAI Pass 验证页面上的说明进行操作。');
   };
   const inbox = normalizeEmail(env.EMAIL_VERIFY_INBOX);
   if (!inbox || normalizeEmail(message.to) !== inbox) { reject('recipient'); return; }

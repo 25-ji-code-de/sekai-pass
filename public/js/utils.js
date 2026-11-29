@@ -79,6 +79,12 @@ export class APIClient {
 
       return data;
     } catch (error) {
+      if (error.status === 403 && error.data?.code === 'email_verification_required'
+        && window.location.pathname !== '/verify-email') {
+        // Retain the restricted session so the user can send and confirm email.
+        const destination = window.location.pathname + window.location.search + (window.location.hash || '');
+        window.location.href = '/verify-email?continue=' + encodeURIComponent(destination);
+      }
       if (error.status === 401) {
         // Token expired or invalid
         localStorage.removeItem('token');

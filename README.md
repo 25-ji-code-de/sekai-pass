@@ -247,7 +247,7 @@ curl https://id.nightcord.de5.net/oauth/userinfo \
 }
 ```
 
-> **`email_verified` 按账号的真实验证状态返回。** 存量账号默认未验证；用户可从账号设置验证邮箱。
+> **邮箱验证为必需步骤。** 未验证账号登录后先进入验证页，可接收验证邮件或主动发送邮件验证，完成后才能使用应用和 OAuth 授权。`email_verified` 按账号的真实验证状态返回。
 > 账号身份应使用 `iss + sub`，不能仅凭邮箱相同关联。首次可信第三方登录可自动关联到本站唯一、已验证的同邮箱账号。
 > 详见[邮箱验证与账号关联](./docs/EMAIL_VERIFICATION.md)。
 

@@ -12,6 +12,8 @@ import { buildIDTokenClaims } from '../src/lib/id-token.ts';
 import { createChallengeState } from '../src/lib/pow.ts';
 import { sendVerificationEmail, type VerificationEmail } from '../src/lib/mailjet.ts';
 import { verificationEmailContent } from '../src/lib/verification-email-template.ts';
+import { hashPassword } from '../src/lib/password.ts';
+import { verifyLinkedExternalEmail } from '../src/lib/external-accounts.ts';
 
 const origin = 'https://pass.example';
 function setup(t: TestContext) {
@@ -65,6 +67,7 @@ function setup(t: TestContext) {
     MAILJET_API_KEY: 'mailjet_test_public', MAILJET_SECRET_KEY: 'mailjet_test_secret',
     GITHUB_CLIENT_ID: 'client', GITHUB_CLIENT_SECRET: 'secret',
     HCAPTCHA_SECRET_KEY: 'test-secret',
+    TURNSTILE_SECRET_KEY: 'test-secret',
     KV: { get: async (key: string) => kv.get(key) ?? null, put: async (key: string, value: string) => { kv.set(key, value); }, delete: async (key: string) => { kv.delete(key); } },
     ASSETS: { fetch: async () => new Response('<html>shell</html>') },
   } as unknown as Parameters<typeof worker.fetch>[1];
@@ -120,7 +123,7 @@ test('email verification uses stored proof, current account and a single-use tok
   assert.equal(payload.Messages.length, 1);
   assert.deepEqual(payload.Messages[0].To, [{ Email: 'alice@example.com' }]);
   assert.equal(payload.Messages[0].TextPart, mails[0].text);
-  assert.ok(payload.Messages[0].HTMLPart.includes('验证邮箱</a>'));
+  assert.ok(payload.Messages[0].HTMLPart.includes('验证电子邮箱地址</a>'));
   assert.ok(payload.Messages[0].HTMLPart.includes(`/verify-email#token=${secret}`));
   assert.equal(payload.Messages[0].TrackClicks, 'disabled');
   assert.equal(payload.Messages[0].TrackOpens, 'disabled');
@@ -167,6 +170,9 @@ function inboundFixture(subject: string, options: { auth?: string; from?: string
 test('inbound verification needs authenticated receipt and confirmation in the originating session', async t => {
   const { request, env, sqlite } = setup(t);
   env.EMAIL_VERIFY_INBOX = inbox;
+  const blocked = await request('/api/apps');
+  assert.equal(blocked.status, 403);
+  assert.equal((await blocked.json()).code, 'email_verification_required');
   assert.equal((await request('/api/auth/email/inbound/start', {}, null)).status, 401);
   const response = await request('/api/auth/email/inbound/start', {});
   assert.equal(response.status, 200);
@@ -194,6 +200,7 @@ test('inbound verification needs authenticated receipt and confirmation in the o
   sqlite.prepare('UPDATE sessions SET id = ? WHERE id = ?').run('alice-session', 'other-session');
   assert.equal((await request('/api/auth/email/inbound/confirm', { token: challenge.token })).status, 200);
   assert.equal((await (await request('/api/auth/me')).json()).email_verified, true);
+  assert.equal((await request('/api/apps')).status, 200, 'inbound confirmation unlocks application access');
   assert.equal((await request('/api/auth/email/inbound/confirm', { token: challenge.token })).status, 400);
   assert.equal((await (await request('/api/auth/email/inbound')).json()).state, 'verified');
   const replay = inboundFixture(challenge.subject);
@@ -344,7 +351,7 @@ test('resend supersedes old tokens and concurrent sends obey per-account throttl
 
 test('failed or missing email transport never marks an address verified', async t => {
   const { env, db, sqlite, emailTransport } = setup(t);
-  await assert.rejects(requestEmailVerification({ DB: db }, 'alice', 'ip'), /暂不可用/);
+  await assert.rejects(requestEmailVerification({ DB: db }, 'alice', 'ip'), /暂时不可用/);
   emailTransport.send = async () => { throw new Error('private upstream detail'); };
   await assert.rejects(requestEmailVerification(env, 'alice', 'ip'), /发送失败/);
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM email_verifications').get()!.n, 0);
@@ -363,7 +370,7 @@ test('provider rejection refunds all limits, reports a useful error and permits 
     assert.equal(response.status, 503, 'failed attempts never exhaust the minute or hourly quota');
     const result = await response.json();
     assert.equal(result.code, 'email_delivery_unavailable');
-    assert.match(result.error, /不占用发送额度/);
+    assert.match(result.error, /不会消耗您的发送配额/);
     assert.equal(response.headers.get('Retry-After'), null);
   }
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM auth_rate_limits').get()!.n, 0);
@@ -621,7 +628,7 @@ test('OAuth callback binds the browser, links verified email and preserves the e
   assert.equal(sqlite.prepare('SELECT user_id FROM oauth_accounts').get()!.user_id, 'alice');
 });
 
-test('legacy unverified accounts receive an explicit authenticated linking path', async t => {
+test('legacy accounts must verify before explicit authenticated linking', async t => {
   const { request, start, mockGitHub, sqlite } = setup(t);
   mockGitHub();
   const { state, cookie } = await start();
@@ -632,10 +639,12 @@ test('legacy unverified accounts receive an explicit authenticated linking path'
   assert.equal(pending.account_exists, true);
   const payload = { ticket, confirm: true };
   assert.equal((await request('/api/auth/external/link-pending', payload, null, pendingCookie)).status, 401);
+  assert.equal((await request('/api/auth/external/link-pending', payload, 'alice', pendingCookie)).status, 403);
+  sqlite.exec('UPDATE users SET email_verified = 1');
   assert.equal((await request('/api/auth/external/link-pending', payload, 'bob', pendingCookie)).status, 409);
   assert.equal((await request('/api/auth/external/link-pending', payload, 'alice', pendingCookie)).status, 200);
   assert.equal(sqlite.prepare('SELECT user_id FROM oauth_accounts').get()!.user_id, 'alice');
-  assert.equal(sqlite.prepare('SELECT email_verified FROM users WHERE id = ?').get('alice')!.email_verified, 0);
+  assert.equal(sqlite.prepare('SELECT email_verified FROM users WHERE id = ?').get('alice')!.email_verified, 1);
   assert.equal((await request('/api/auth/external/link-pending', payload, 'alice', pendingCookie)).status, 410);
 });
 
@@ -649,6 +658,9 @@ test('existing subject bindings take precedence over changed provider email', as
   const browser = response.headers.get('set-cookie')!.match(new RegExp(ticketCookieName(ticket) + '=([^;]+)'))![1];
   const handoff = await (await request('/api/auth/external/handoff', { ticket }, null, `${ticketCookieName(ticket)}=${browser}`)).json();
   assert.equal(sqlite.prepare('SELECT user_id FROM sessions WHERE id = ?').get(handoff.token)!.user_id, 'bob');
+  assert.equal(handoff.verification_required, true);
+  assert.equal(handoff.redirect, '/verify-email?continue=%2Fsettings');
+  assert.equal(sqlite.prepare("SELECT email_verified FROM users WHERE id = 'bob'").get()!.email_verified, 0);
 });
 
 test('tickets are bound to purpose and browser, expire, and consume atomically', async t => {
@@ -668,7 +680,7 @@ test('userinfo returns the actual verified claim and never discloses it without 
   const { request, sqlite } = setup(t);
   sqlite.exec(`INSERT INTO applications (id,name,client_id,client_secret,redirect_uris,created_at) VALUES ('app','app','client','','[]',1)`);
   sqlite.prepare('INSERT INTO access_tokens VALUES (?, ?, ?, ?, ?, ?)').run('alice-session', 'alice', 'client', 'openid email', Date.now() + 60000, Date.now());
-  assert.equal((await (await request('/oauth/userinfo')).json()).email_verified, false);
+  assert.equal((await request('/oauth/userinfo')).status, 401);
   sqlite.exec("UPDATE users SET email_verified = 1 WHERE id = 'alice'");
   assert.equal((await (await request('/oauth/userinfo')).json()).email_verified, true);
   sqlite.exec("UPDATE access_tokens SET scope = 'openid profile'");
@@ -696,6 +708,101 @@ test('password signup normalizes email, sends verification and remains unverifie
   assert.equal(mails[0].to, 'new@example.com');
   assert.equal(sqlite.prepare('SELECT email_verified FROM users WHERE id = ?').get(result.user.id)!.email_verified, 0);
   assert.equal(sqlite.prepare('SELECT user_id FROM sessions WHERE id = ?').get(result.token)!.user_id, result.user.id);
+});
+
+test('password login issues a restricted session that gains access only after email confirmation', async t => {
+  const { request, kv, sqlite, env, mails, token, mockFetch } = setup(t);
+  sqlite.prepare("UPDATE users SET hashed_password = ? WHERE id = 'alice'").run(await hashPassword('test-password'));
+  mockFetch(async () => Response.json({ success: true }));
+  kv.set('challenge:login', JSON.stringify(createChallengeState('192.0.2.1')));
+  const response = await request('/api/auth/login', {
+    username: 'alice', p: btoa(`test-password|${'a'.repeat(32)}|${Date.now()}`),
+    nonce: 'b'.repeat(32), fp: 'fingerprint', ts: Date.now(),
+    challengeId: 'login', captchaType: 'turnstile', 'cf-turnstile-response': 'proof',
+  }, null);
+  assert.equal(response.status, 200);
+  const login = await response.json();
+  assert.equal(login.verification_required, true);
+  assert.equal(login.user.email_verified, false);
+  const authenticated = (path: string, method = 'GET', body?: unknown) => worker.fetch(new Request(origin + path, {
+    method, headers: { Authorization: `Bearer ${login.token}`, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  }), env);
+  for (const [method, path] of [
+    ['GET', '/api/apps'], ['POST', '/api/apps'], ['PUT', '/api/auth/profile'],
+    ['GET', '/api/auth/passkeys'], ['POST', '/api/auth/passkeys/register/options'],
+    ['POST', '/api/auth/passkeys/register/verify'], ['DELETE', '/api/auth/passkeys/example'],
+    ['GET', '/api/auth/external/accounts'], ['DELETE', '/api/auth/external/accounts/github'],
+    ['POST', '/api/auth/external/link-pending'], ['GET', '/api/oauth/authorize'],
+  ]) {
+    const blocked = await authenticated(path, method);
+    assert.equal(blocked.status, 403, `${method} ${path}`);
+    assert.equal((await blocked.json()).code, 'email_verification_required');
+  }
+  assert.equal((await authenticated('/api/auth/external/github/start', 'POST', { mode: 'link' })).status, 403);
+  assert.equal((await authenticated('/api/auth/me')).status, 200);
+  assert.equal((await authenticated('/api/auth/email/send', 'POST', {})).status, 200);
+  assert.equal(mails.length, 1);
+  assert.equal((await authenticated('/api/auth/email/verify', 'POST', { token: token() })).status, 200);
+  assert.equal((await authenticated('/api/apps')).status, 200);
+  assert.equal((await authenticated('/api/auth/passkeys')).status, 200);
+  assert.equal((await request('/api/auth/logout', {}, 'bob')).status, 200, 'unverified accounts can log out');
+});
+
+test('only a bound subject with authoritative, unchanged, unique email can verify a legacy account', async t => {
+  const { db, identity, sqlite, addUser } = setup(t);
+  await verifyLinkedExternalEmail(db, 'alice', identity());
+  assert.equal(sqlite.prepare("SELECT email_verified FROM users WHERE id = 'alice'").get()!.email_verified, 0);
+  sqlite.exec("INSERT INTO oauth_accounts VALUES ('github', '123', 'alice', 1)");
+  for (const overrides of [{ emailVerified: false }, { emailAuthority: false }, { email: 'bob@example.com' }, { subject: 'other' }]) {
+    await verifyLinkedExternalEmail(db, 'alice', identity(overrides));
+    assert.equal(sqlite.prepare("SELECT email_verified FROM users WHERE id = 'alice'").get()!.email_verified, 0);
+  }
+  addUser('duplicate', 'ALICE@EXAMPLE.COM');
+  await verifyLinkedExternalEmail(db, 'alice', identity());
+  assert.equal(sqlite.prepare("SELECT email_verified FROM users WHERE id = 'alice'").get()!.email_verified, 0);
+  sqlite.exec("DELETE FROM users WHERE id = 'duplicate'");
+  await verifyLinkedExternalEmail(db, 'alice', identity());
+  assert.equal(sqlite.prepare("SELECT email_verified FROM users WHERE id = 'alice'").get()!.email_verified, 1);
+});
+
+test('trusted login through an existing subject verifies email and continues directly', async t => {
+  const { request, start, mockGitHub, sqlite } = setup(t);
+  mockGitHub();
+  sqlite.exec("INSERT INTO oauth_accounts VALUES ('github', '123', 'alice', 1)");
+  const { state, cookie } = await start();
+  const response = await request('/api/auth/external/github/callback?state=' + state + '&code=code', undefined, null, cookie);
+  const ticket = new URL(response.headers.get('location')!, origin).searchParams.get('ticket')!;
+  const browser = response.headers.get('set-cookie')!.match(new RegExp(ticketCookieName(ticket) + '=([^;]+)'))![1];
+  const handoff = await (await request('/api/auth/external/handoff', { ticket }, null, `${ticketCookieName(ticket)}=${browser}`)).json();
+  assert.equal(handoff.verification_required, false);
+  assert.equal(handoff.redirect, '/settings');
+  assert.equal(sqlite.prepare("SELECT email_verified FROM users WHERE id = 'alice'").get()!.email_verified, 1);
+});
+
+test('legacy unverified authorization codes and refresh tokens cannot mint application tokens', async t => {
+  const { sqlite, env } = setup(t);
+  const now = Date.now();
+  sqlite.exec(`INSERT INTO applications (id,name,client_id,client_secret,redirect_uris,created_at)
+    VALUES ('app','app','client','','["https://app.example/callback"]',1)`);
+  sqlite.prepare(`INSERT INTO auth_codes (code,user_id,client_id,redirect_uri,code_challenge,code_challenge_method,scope,expires_at,created_at)
+    VALUES ('old-code','alice','client','https://app.example/callback','E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM','S256','profile',?,?)`)
+    .run(now + 60000, now);
+  sqlite.prepare(`INSERT INTO refresh_tokens (token,user_id,client_id,scope,expires_at,created_at)
+    VALUES ('old-refresh','alice','client','profile',?,?)`).run(now + 60000, now);
+  const redeem = (grant: string) => worker.fetch(new Request(origin + '/oauth/token', { method: 'POST', body: new URLSearchParams({
+    grant_type: grant, client_id: 'client', code: 'old-code', refresh_token: 'old-refresh',
+    redirect_uri: 'https://app.example/callback', code_verifier: 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk',
+  }) }), env);
+  for (const grant of ['authorization_code', 'refresh_token']) {
+    const result = await redeem(grant);
+    assert.equal(result.status, 400);
+    assert.equal((await result.json()).error, 'invalid_grant');
+  }
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM access_tokens').get()!.n, 0);
+  sqlite.exec("UPDATE users SET email_verified = 1 WHERE id = 'alice'");
+  assert.equal((await redeem('authorization_code')).status, 200);
+  assert.equal((await redeem('refresh_token')).status, 200);
 });
 
 for (const changedEmail of [false, true]) {

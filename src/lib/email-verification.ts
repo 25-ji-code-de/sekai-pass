@@ -70,33 +70,33 @@ function deliveryError(error: unknown): EmailVerificationError {
     ...(typeof httpStatus === 'number' && Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599 ? { provider_http_status: httpStatus } : {}),
   }));
   if (providerCode === 'E_MAILJET_CONFIGURATION') {
-    return new EmailVerificationError('邮件服务暂时无法向此邮箱投递，请联系管理员。此次失败不占用发送额度。', 503, 'email_delivery_unavailable');
+    return new EmailVerificationError('该电子邮箱地址暂时无法使用邮件服务，请联系管理员。此次失败不会消耗您的发送配额。', 503, 'email_delivery_unavailable');
   }
   if (providerCode === 'E_MAILJET_QUOTA_EXCEEDED' || providerCode === 'E_MAILJET_RATE_LIMITED') {
-    return new EmailVerificationError('邮件服务暂时达到发送上限，请稍后重试。此次失败不占用你的发送额度。', 503, 'email_service_limited');
+    return new EmailVerificationError('邮件服务已达到发送上限，请稍后再试。此次失败不会消耗您的发送配额。', 503, 'email_service_limited');
   }
-  return new EmailVerificationError('验证邮件发送失败，请稍后重试。此次失败不占用发送额度。', 503, 'email_send_failed');
+  return new EmailVerificationError('验证邮件发送失败，请稍后再试。此次失败不会消耗您的发送配额。', 503, 'email_send_failed');
 }
 
 export async function requestEmailVerification(env: EmailEnv, userId: string, ip: string) {
   const user = await env.DB.prepare('SELECT email, email_verified FROM users WHERE id = ?')
     .bind(userId).first<{ email: string; email_verified: number }>();
-  if (!user) throw new EmailVerificationError('账号不存在。', 400);
+  if (!user) throw new EmailVerificationError('账户不存在。', 400);
   if (isEmailVerified(user.email_verified)) return { verified: true, sent: false };
   const email = normalizeEmail(user.email);
-  if (!email) throw new EmailVerificationError('账号邮箱格式无效，请联系管理员。', 409);
+  if (!email) throw new EmailVerificationError('电子邮箱地址格式无效，请联系管理员。', 409);
   const duplicates = await env.DB.prepare('SELECT COUNT(*) AS n FROM users WHERE lower(trim(email)) = ?')
     .bind(email).first<{ n: number }>();
-  if (duplicates?.n !== 1) throw new EmailVerificationError('该邮箱对应多个历史账号，请联系管理员处理。', 409);
+  if (duplicates?.n !== 1) throw new EmailVerificationError('此电子邮箱地址对应多个历史账户，请联系管理员寻求帮助。', 409);
   let origin: URL;
   try {
     origin = new URL(env.PUBLIC_ORIGIN || '');
     if (origin.protocol !== 'https:' || origin.username || origin.password || origin.pathname !== '/' || origin.search || origin.hash) throw new Error();
   } catch {
-    throw new EmailVerificationError('邮件验证暂不可用，请稍后再试。', 503);
+    throw new EmailVerificationError('邮箱验证功能暂时不可用，请稍后再试。', 503);
   }
   if (!env.MAILJET_API_KEY?.trim() || !env.MAILJET_SECRET_KEY?.trim() || !normalizeEmail(env.EMAIL_FROM)) {
-    throw new EmailVerificationError('邮件验证暂不可用，请稍后再试。', 503);
+    throw new EmailVerificationError('邮箱验证功能暂时不可用，请稍后再试。', 503);
   }
 
   const now = Date.now();
@@ -121,7 +121,7 @@ export async function requestEmailVerification(env: EmailEnv, userId: string, ip
     try {
       await sendVerificationEmail(env.MAILJET_API_KEY, env.MAILJET_SECRET_KEY, {
         from: { name: 'SEKAI Pass', email: normalizeEmail(env.EMAIL_FROM)! }, to: email,
-        subject: '验证你的 SEKAI Pass 邮箱', ...content,
+        subject: '验证您的 SEKAI Pass 电子邮箱地址。', ...content,
       });
     } catch (error) { throw deliveryError(error); }
   } catch (error) {
@@ -145,7 +145,7 @@ export async function requestEmailVerification(env: EmailEnv, userId: string, ip
 
 export async function confirmEmailVerification(db: D1Database, userId: string, token: unknown) {
   if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token)) {
-    throw new EmailVerificationError('验证链接无效或已过期，请重新发送。', 400);
+    throw new EmailVerificationError('验证链接无效或已过期。请重新发送。', 400);
   }
   const tokenHash = await hashAuthValue(token);
   const now = Date.now();
@@ -161,6 +161,6 @@ export async function confirmEmailVerification(db: D1Database, userId: string, t
     db.prepare('DELETE FROM email_verifications WHERE user_id = ? AND token_hash = ?').bind(userId, tokenHash),
   ]);
   if (results[0].meta.changes !== 1) {
-    throw new EmailVerificationError('验证链接无效、已过期或不属于当前账号，请确认登录账号后重试。', 400);
+    throw new EmailVerificationError('验证链接无效、已过期，或不属于当前账户。请确认您登录的账户，然后重试。', 400);
   }
 }

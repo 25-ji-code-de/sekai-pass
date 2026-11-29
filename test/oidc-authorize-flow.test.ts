@@ -34,8 +34,8 @@ function setup(t: TestContext) {
   sqlite.exec(readFileSync(join(import.meta.dirname, '../schema.sql'), 'utf8'));
   const now = Date.now();
   sqlite.prepare(`INSERT INTO users
-    (id, username, email, hashed_password, avatar_url, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)`)
+    (id, username, email, hashed_password, avatar_url, created_at, updated_at, email_verified)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 1)`)
     .run('test-user', 'nako', 'nako@example.com', 'unused', AVATAR, now, now);
   sqlite.prepare('INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)')
     .run('test-session', 'test-user', now + 30 * 24 * 60 * 60 * 1000);
@@ -105,6 +105,29 @@ function noCodes(sqlite: DatabaseSync) {
 }
 
 describe('one SPA consent flow with shared backend validation', () => {
+  test('unverified legacy sessions cannot preview or authorize using Bearer or cookies', async t => {
+    const { request, submit, sqlite } = setup(t);
+    sqlite.exec('UPDATE users SET email_verified = 0');
+    const params = authorizationParams(REDIRECT_URIS[1]);
+    for (const response of [await request('/api/oauth/authorize?' + params),
+      await submit({ ...Object.fromEntries(params), action: 'allow' })]) {
+      assert.equal(response.status, 403);
+      assert.equal((await response.json() as any).code, 'email_verification_required');
+      noStore(response);
+    }
+    const form = new URLSearchParams(params);
+    form.set('action', 'allow');
+    const response = await request('/oauth/authorize', { method: 'POST', body: form }, 'cookie');
+    const verification = new URL(response.headers.get('Location')!, ORIGIN);
+    assert.equal(verification.pathname, '/verify-email');
+    const continuation = new URL(verification.searchParams.get('continue')!, ORIGIN);
+    assert.equal(continuation.pathname, '/oauth/authorize');
+    assert.deepEqual(Object.fromEntries(continuation.searchParams), Object.fromEntries(params));
+    noCodes(sqlite);
+    sqlite.exec('UPDATE users SET email_verified = 1');
+    assert.equal((await submit({ ...Object.fromEntries(params), action: 'allow' })).status, 200);
+  });
+
   test('direct visits and reloads serve the public shell without database queries', async t => {
     const { request, stats } = setup(t);
     const params = authorizationParams(REDIRECT_URIS[1]);

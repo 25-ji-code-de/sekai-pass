@@ -248,13 +248,13 @@ app.post("/oauth/authorize", async (c) => {
   const { user, session } = sessionId
     ? await lucia.validateSession(sessionId)
     : { user: null, session: null };
-  if (!user) {
+  if (!user || !user.emailVerified) {
     const params = new URLSearchParams({ response_type: "code" });
     for (const key of ["client_id", "redirect_uri", "code_challenge", "code_challenge_method", "state", "scope", "nonce"]) {
       if (typeof form[key] === "string") params.set(key, form[key]);
     }
     const path = "/oauth/authorize?" + params.toString();
-    return c.redirect("/login?redirect=" + encodeURIComponent(path));
+    return c.redirect((user ? '/verify-email?continue=' : '/login?redirect=') + encodeURIComponent(path));
   }
   if (session?.fresh) {
     const cookie = lucia.createSessionCookie(session.id);
@@ -312,7 +312,8 @@ app.post("/oauth/token", async (c) => {
     }
 
     const authCode = await c.env.DB.prepare(
-      "SELECT * FROM auth_codes WHERE code = ? AND client_id = ?"
+      `SELECT * FROM auth_codes WHERE code = ? AND client_id = ?
+       AND EXISTS (SELECT 1 FROM users WHERE id = auth_codes.user_id AND email_verified = 1)`
     ).bind(code, clientId).first();
 
     if (!authCode || (authCode.expires_at as number) < Date.now()) {

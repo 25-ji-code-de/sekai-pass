@@ -87,7 +87,8 @@ export async function validateAccessToken(
   token: string
 ): Promise<AccessTokenInfo | null> {
   const result = await db.prepare(
-    "SELECT user_id, client_id, scope, expires_at FROM access_tokens WHERE token = ? AND expires_at > ?"
+    `SELECT user_id, client_id, scope, expires_at FROM access_tokens WHERE token = ? AND expires_at > ?
+     AND EXISTS (SELECT 1 FROM users WHERE id = access_tokens.user_id AND email_verified = 1)`
   ).bind(token, Date.now()).first();
 
   if (!result) {
@@ -111,7 +112,8 @@ export async function refreshAccessToken(
 ): Promise<TokenPair | null> {
   // Validate refresh token
   const result = await db.prepare(
-    "SELECT user_id, client_id, scope, expires_at FROM refresh_tokens WHERE token = ? AND expires_at > ?"
+    `SELECT user_id, client_id, scope, expires_at FROM refresh_tokens WHERE token = ? AND expires_at > ?
+     AND EXISTS (SELECT 1 FROM users WHERE id = refresh_tokens.user_id AND email_verified = 1)`
   ).bind(refreshToken, Date.now()).first();
 
   if (!result) {

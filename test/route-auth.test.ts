@@ -108,7 +108,7 @@ const ALL = [...routes("src/lib/api.ts"), ...routes("src/index.ts")];
 function isGuarded(r: Route): boolean {
   const sessionCheck =
     /requireUser\(c\)/.test(r.body) || /c\.get\(["']user["']\)/.test(r.body) ||
-    (/lucia\.validateSession\(sessionId\)/.test(r.body) && /if \(!user\)/.test(r.body));
+    (/lucia\.validateSession\(sessionId\)/.test(r.body) && /if \(!user(?:\)| \|\|)/.test(r.body));
   const rejects = /401/.test(r.body) || REDIRECTS_TO_LOGIN.has(r.key);
   if (sessionCheck && rejects) return true;
 

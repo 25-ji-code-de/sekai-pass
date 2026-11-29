@@ -46,7 +46,7 @@ import { isUniqueConstraintError } from "./db-errors.ts";
 import { confirmEmailVerification, requestEmailVerification, EmailVerificationError, isEmailVerified, normalizeEmail, type EmailBindings } from './email-verification.ts';
 import { startInboundVerification, inboundVerificationStatus, confirmInboundVerification } from './inbound-email-verification.ts';
 import { saveAuthTicket, readAuthTicket, ticketCookieName } from './auth-tickets.ts';
-import { autoLinkExternalAccount, findEmailAccounts, trustedExternalEmail, recoverExternalAccount } from './external-accounts.ts';
+import { autoLinkExternalAccount, findEmailAccounts, trustedExternalEmail, recoverExternalAccount, verifyLinkedExternalEmail } from './external-accounts.ts';
 import {
   buildAuthorizationUrl,
   createPKCEChallenge,
@@ -457,6 +457,25 @@ apiRouter.use("*", async (c, next) => {
     c.set("session", null);
   }
 
+  // Unverified sessions prove account ownership solely for email verification.
+  // Public authentication routes remain reachable to sign in/switch accounts.
+  const user = c.get('user');
+  const path = c.req.path.replace(/^\/api/, '');
+  const verificationAccess = new Set([
+    'GET /auth/me', 'POST /auth/logout', 'POST /auth/email/send', 'POST /auth/email/verify',
+    'GET /auth/email/inbound', 'POST /auth/email/inbound/start', 'POST /auth/email/inbound/confirm',
+    'GET /config', 'GET /challenge/init', 'POST /challenge/report',
+    'POST /auth/login', 'POST /auth/register',
+    'GET /auth/external/providers', 'GET /auth/external/pending',
+    'POST /auth/external/handoff', 'POST /auth/external/complete',
+    'POST /auth/passkeys/login/options', 'POST /auth/passkeys/login/verify',
+  ]);
+  const publicExternalFlow = (c.req.method === 'POST' && /^\/auth\/external\/[^/]+\/start$/.test(path))
+    || (c.req.method === 'GET' && /^\/auth\/external\/[^/]+\/callback$/.test(path));
+  if (user && !user.emailVerified && !verificationAccess.has(`${c.req.method} ${path}`) && !publicExternalFlow) {
+    return c.json({ error: '在继续使用 SEKAI Pass 之前，请先验证您的电子邮箱地址。', code: 'email_verification_required' }, 403,
+      { 'Cache-Control': 'no-store', 'CDN-Cache-Control': 'no-store' });
+  }
   await next();
 });
 
@@ -490,7 +509,7 @@ apiRouter.use('/auth/email/*', async (c, next) => {
 
 apiRouter.post('/auth/email/send', async (c) => {
   const user = c.get('user');
-  if (!user) return c.json({ error: '请先登录需要验证邮箱的账号。' }, 401);
+  if (!user) return c.json({ error: '请登录需要进行邮箱验证的账户。' }, 401);
   try {
     return c.json(await requestEmailVerification(c.env, user.id, clientIp(c)));
   } catch (error) {
@@ -498,53 +517,53 @@ apiRouter.post('/auth/email/send', async (c) => {
       if (error.retryAfter) c.header('Retry-After', String(error.retryAfter));
       return c.json({ error: error.message, code: error.code, retry_after: error.retryAfter }, error.status);
     }
-    return c.json({ error: '暂时无法发送验证邮件，请稍后重试。' }, 503);
+    return c.json({ error: '暂时无法发送验证邮件，请稍后再试。' }, 503);
   }
 });
 
 apiRouter.post('/auth/email/verify', async (c) => {
   const user = c.get('user');
-  if (!user) return c.json({ error: '请先登录需要验证邮箱的原账号。' }, 401);
+  if (!user) return c.json({ error: '请登录需要进行邮箱验证的原始账户。' }, 401);
   const body = await c.req.json().catch(() => ({}));
   try {
     await confirmEmailVerification(c.env.DB, user.id, body.token);
     return c.json({ verified: true });
   } catch (error) {
     if (error instanceof EmailVerificationError) return c.json({ error: error.message }, error.status);
-    return c.json({ error: '邮箱验证失败，请稍后重试。' }, 503);
+    return c.json({ error: '邮箱验证失败，请稍后再试。' }, 503);
   }
 });
 
 apiRouter.get('/auth/email/inbound', async (c) => {
   const user = c.get('user'), session = c.get('session');
-  if (!user || !session) return c.json({ error: '请先登录需要验证邮箱的账号。' }, 401);
+  if (!user || !session) return c.json({ error: '请登录需要进行邮箱验证的账户。' }, 401);
   try { return c.json(await inboundVerificationStatus(c.env, user.id, session.id)); }
-  catch { return c.json({ error: '暂时无法检查邮件，请稍后重试。' }, 503); }
+  catch { return c.json({ error: '暂时无法检查邮箱，请稍后再试。' }, 503); }
 });
 
 apiRouter.post('/auth/email/inbound/start', async (c) => {
   const user = c.get('user'), session = c.get('session');
-  if (!user || !session) return c.json({ error: '请先登录需要验证邮箱的账号。' }, 401);
+  if (!user || !session) return c.json({ error: '请登录需要进行邮箱验证的账户。' }, 401);
   try { return c.json(await startInboundVerification(c.env, user.id, session.id, clientIp(c))); }
   catch (error) {
     if (error instanceof EmailVerificationError) {
       if (error.retryAfter) c.header('Retry-After', String(error.retryAfter));
       return c.json({ error: error.message, code: error.code, retry_after: error.retryAfter }, error.status);
     }
-    return c.json({ error: '暂时无法生成验证邮件，请稍后重试。' }, 503);
+    return c.json({ error: '暂时无法生成验证邮件，请稍后再试。' }, 503);
   }
 });
 
 apiRouter.post('/auth/email/inbound/confirm', async (c) => {
   const user = c.get('user'), session = c.get('session');
-  if (!user || !session) return c.json({ error: '请先登录需要验证邮箱的账号。' }, 401);
+  if (!user || !session) return c.json({ error: '请登录需要进行邮箱验证的账户。' }, 401);
   const body = await c.req.json().catch(() => ({}));
   try {
     await confirmInboundVerification(c.env, user.id, session.id, body.token);
     return c.json({ verified: true });
   } catch (error) {
     if (error instanceof EmailVerificationError) return c.json({ error: error.message }, error.status);
-    return c.json({ error: '暂时无法确认验证，请稍后重试。' }, 503);
+    return c.json({ error: '暂时无法确认验证，请稍后再试。' }, 503);
   }
 });
 
@@ -566,6 +585,9 @@ apiRouter.post("/auth/external/:provider/start", async (c) => {
   const mode = body.mode === "link" ? "link" : "login";
   const user = c.get("user");
   if (mode === "link" && !user) return c.json({ error: "未授权" }, 401);
+  if (mode === 'link' && !user.emailVerified) {
+    return c.json({ error: '在绑定第三方账户之前，请先验证您的电子邮箱地址。', code: 'email_verification_required' }, 403);
+  }
 
   const state = randomOAuthValue();
   const verifier = randomOAuthValue(48);
@@ -608,7 +630,7 @@ apiRouter.get("/auth/external/:provider/callback", async (c) => {
 
   const browser = browserForTicket(c, state);
   const flow = await readAuthTicket<ExternalFlowState>(c.env.DB, 'external:flow', state, browser, true);
-  if (!flow) return c.redirect(externalErrorRedirect("登录请求已失效或不属于此浏览器，请重试"));
+  if (!flow) return c.redirect(externalErrorRedirect("登录请求已过期或与当前浏览器不兼容，请重试。"));
   if (
     flow.provider !== providerId ||
     Date.now() - flow.createdAt > EXTERNAL_FLOW_TTL * 1000
@@ -645,7 +667,8 @@ apiRouter.get("/auth/external/:provider/callback", async (c) => {
     if (flow.mode === "link") {
       if (!flow.userId || !flow.sessionId) return c.redirect(externalErrorRedirect("绑定请求无效", "link"));
       const active = await initializeLucia(c.env.DB).validateSession(flow.sessionId);
-      if (active.user?.id !== flow.userId) return c.redirect(externalErrorRedirect("请重新登录后绑定", "link"));
+      if (active.user?.id !== flow.userId) return c.redirect(externalErrorRedirect("请重新登录后再进行绑定。", "link"));
+      if (!active.user.emailVerified) return c.redirect('/verify-email?continue=%2Fsettings');
       if (linked && linked.user_id !== flow.userId) {
         return c.redirect(externalErrorRedirect("该第三方账号已绑定其他 SEKAI Pass 账号", "link"));
       }
@@ -658,6 +681,7 @@ apiRouter.get("/auth/external/:provider/callback", async (c) => {
     }
 
     if (linked) {
+      await verifyLinkedExternalEmail(c.env.DB, String(linked.user_id), identity);
       const ticket = await createExternalSession(c, String(linked.user_id), flow.redirect, browser);
       return c.redirect(`/external/complete?ticket=${encodeURIComponent(ticket)}`);
     }
@@ -712,9 +736,12 @@ apiRouter.post("/auth/external/handoff", async (c) => {
   const lucia = initializeLucia(c.env.DB);
   const { session, user } = await lucia.validateSession(handoff.sessionId);
   if (!session || !user) return c.json({ error: "登录会话无效" }, 401);
+  const destination = sanitizeInternalRedirect(handoff.redirect);
   const response = c.json({
     token: session.id,
-    redirect: sanitizeInternalRedirect(handoff.redirect),
+    verification_required: !user.emailVerified,
+    redirect: user.emailVerified || new URL(destination, c.req.url).pathname === '/verify-email'
+      ? destination : '/verify-email?continue=' + encodeURIComponent(destination),
   }, 200, { "Cache-Control": "no-store", Pragma: "no-cache" });
   return response;
 });
@@ -722,22 +749,22 @@ apiRouter.post("/auth/external/handoff", async (c) => {
 // When email cannot establish ownership, confirm with an existing account session.
 apiRouter.post('/auth/external/link-pending', async (c) => {
   const user = c.get('user');
-  if (!user) return c.json({ error: '请先登录原账号，再确认关联。' }, 401);
+  if (!user) return c.json({ error: '请先登录原始账户，然后确认关联。' }, 401);
   const body = await c.req.json().catch(() => ({}));
   const ticket = typeof body.ticket === 'string' ? body.ticket : '';
   const pending = await readAuthTicket<ExternalPendingState>(c.env.DB, 'external:pending', ticket, browserForTicket(c, ticket));
   if (!pending) return c.json({ error: '登录请求已过期，请重新使用第三方登录。' }, 410);
-  if (body.confirm !== true) return c.json({ error: '请确认关联此第三方账号。' }, 400);
+  if (body.confirm !== true) return c.json({ error: '请确认关联此第三方账户。' }, 400);
   const candidates = await findEmailAccounts(c.env.DB, pending.identity.email);
   if (candidates.length !== 1 || candidates[0].id !== user.id) {
-    return c.json({ error: '当前登录账号与该邮箱对应的账号不同，请切换账号后重试。' }, 409);
+    return c.json({ error: '当前登录的账户与此电子邮箱地址所关联的账户不一致。请切换账户后再试。' }, 409);
   }
   await c.env.DB.prepare(`INSERT INTO oauth_accounts (provider, provider_user_id, user_id, created_at)
     VALUES (?, ?, ?, ?) ON CONFLICT(provider, provider_user_id) DO NOTHING`)
     .bind(pending.identity.provider, pending.identity.subject, user.id, Date.now()).run();
   const linked = await c.env.DB.prepare('SELECT user_id FROM oauth_accounts WHERE provider = ? AND provider_user_id = ?')
     .bind(pending.identity.provider, pending.identity.subject).first<{ user_id: string }>();
-  if (linked?.user_id !== user.id) return c.json({ error: '此第三方账号已经关联其他账号。' }, 409);
+  if (linked?.user_id !== user.id) return c.json({ error: '该第三方账户已被关联至其他账户。' }, 409);
   await readAuthTicket(c.env.DB, 'external:pending', ticket, browserForTicket(c, ticket), true);
   return c.json({ success: true, redirect: sanitizeExternalLoginRedirect(pending.redirect) });
 });
@@ -778,10 +805,10 @@ apiRouter.post("/auth/external/complete", async (c) => {
     if (existingAccount) return c.json({ error: "该第三方账号已绑定，请重新登录" }, 409);
 
     if ((await findEmailAccounts(c.env.DB, email)).length) {
-      return c.json({ error: "此邮箱已有账号，请登录原账号以确认关联。", code: 'account_exists' }, 409);
+      return c.json({ error: "此电子邮箱地址已有对应账户。请登录原始账户以确认关联。", code: 'account_exists' }, 409);
     }
     const existingUser = await c.env.DB.prepare('SELECT id FROM users WHERE username = ?').bind(username).first();
-    if (existingUser) return c.json({ error: "用户名已被使用，请换一个用户名。" }, 409);
+    if (existingUser) return c.json({ error: "用户名已被占用，请更换用户名。" }, 409);
     const emailVerified = trustedExternalEmail(pending.identity, email);
 
     const userId = generateId();
@@ -1052,7 +1079,7 @@ apiRouter.post("/auth/passkeys/login/verify", async (c) => {
   if (!credentialId) return c.json({ error: "无法验证通行密钥" }, 400);
 
   const row = await c.env.DB.prepare(
-    `SELECT passkeys.*, users.username, users.email, users.display_name
+    `SELECT passkeys.*, users.username, users.email, users.email_verified, users.display_name
      FROM passkeys INNER JOIN users ON users.id = passkeys.user_id
      WHERE passkeys.credential_id = ?`,
   ).bind(credentialId).first();
@@ -1091,10 +1118,12 @@ apiRouter.post("/auth/passkeys/login/verify", async (c) => {
     return c.json({
       success: true,
       token: session.id,
+      verification_required: !isEmailVerified(row.email_verified),
       user: {
         id: row.user_id,
         username: row.username,
         email: row.email,
+        email_verified: isEmailVerified(row.email_verified),
         display_name: row.display_name,
       },
     }, 200, { "Cache-Control": "no-store", Pragma: "no-cache" });
@@ -1218,10 +1247,12 @@ apiRouter.post("/auth/login", async (c) => {
     return c.json({
       success: true,
       token: session.id,
+      verification_required: !isEmailVerified(result.email_verified),
       user: {
         id: result.id,
         username: result.username,
         email: result.email,
+        email_verified: isEmailVerified(result.email_verified),
         display_name: result.display_name
       }
     }, 200, {
@@ -1298,6 +1329,7 @@ apiRouter.post("/auth/register", async (c) => {
         display_name
       },
       email_verification_sent: emailVerificationSent,
+      verification_required: true,
     }, 200, {
       "Cache-Control": "no-store",
       "Pragma": "no-cache"

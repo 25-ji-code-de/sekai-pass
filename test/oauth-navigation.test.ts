@@ -11,7 +11,7 @@ import { runInNewContext } from 'node:vm';
 
 // Execute the real SPA router with page renderers stubbed. History updates
 // the current URL, letting login and back/forward exercise the same routing.
-async function router(path: string, initialToken: string | null = 'session') {
+async function router(path: string, initialToken: string | null = 'session', verified = true) {
   let current = new URL(path, 'https://pass.example');
   let token = initialToken;
   const navigations: string[] = [];
@@ -44,7 +44,7 @@ async function router(path: string, initialToken: string | null = 'session') {
     console,
     APIClient: class {
       setAuthToken() {}
-      async get() { return {}; }
+      async get() { return { email_verified: verified }; }
     },
     ...Object.fromEntries(['Login', 'Register', 'Dashboard', 'Settings', 'Apps', 'Authorize', 'ExternalComplete', 'About', 'VerifyEmail']
       .map(page => [`render${page}`, () => rendered.push(page)])),
@@ -58,7 +58,7 @@ async function router(path: string, initialToken: string | null = 'session') {
     getToken() { return token; },
     popstate(path: string) {
       current = new URL(path, current);
-      listeners.get('popstate')!();
+      return listeners.get('popstate')!();
     },
   };
 }
@@ -72,6 +72,32 @@ const consent = '/oauth/authorize?' + new URLSearchParams({
 });
 
 describe('SPA consent navigation', () => {
+  test('unverified sessions go to verification with the complete continuation', async () => {
+    for (const path of [consent, '/settings', '/apps', '/', '/login?redirect=' + encodeURIComponent(consent)]) {
+      const app = await router(path, 'limited-session', false);
+      assert.deepEqual(app.rendered, ['VerifyEmail']);
+      assert.equal(app.window.location.pathname, '/verify-email');
+      assert.equal(new URLSearchParams(app.window.location.search).get('continue'), path.startsWith('/login') ? consent : path);
+      assert.equal(app.getToken(), 'limited-session');
+    }
+  });
+
+  test('verification-required API errors preserve the session and authorization parameters', async () => {
+    let token: string | null = 'limited-session';
+    const location = { pathname: '/oauth/authorize', search: consent.slice(consent.indexOf('?')), href: '' };
+    const source = readFileSync(join(import.meta.dirname, '../public/js/utils.js'), 'utf8');
+    const request = runInNewContext(source.replace(/^export /gm, '') + "\nnew APIClient('/api').get('/oauth/authorize');", {
+      window: { location },
+      localStorage: { getItem: () => token, removeItem: () => { token = null; } },
+      fetch: async () => new Response(JSON.stringify({ code: 'email_verification_required' }), { status: 403 }),
+    });
+    await assert.rejects(request, { status: 403 });
+    assert.equal(token, 'limited-session');
+    const target = new URL(location.href, 'https://pass.example');
+    assert.equal(target.pathname, '/verify-email');
+    assert.equal(target.searchParams.get('continue'), consent);
+  });
+
   test('verification and linking pages remain accessible with an existing login', async () => {
     assert.deepEqual((await router('/verify-email')).rendered, ['VerifyEmail']);
     assert.deepEqual((await router('/external/complete?ticket=opaque')).rendered, ['ExternalComplete']);
@@ -87,7 +113,7 @@ describe('SPA consent navigation', () => {
   test('login completion renders consent within the SPA with the full query', async () => {
     const app = await router('/login', null);
     app.setToken('new-session');
-    app.window.navigate(consent);
+    await app.window.navigate(consent);
     assert.deepEqual(app.navigations, []);
     assert.deepEqual(app.rendered, ['Login', 'Authorize']);
     assert.equal(app.window.location.pathname + app.window.location.search, consent);
@@ -107,14 +133,14 @@ describe('SPA consent navigation', () => {
     assert.equal(app.window.location.pathname, '/login');
     assert.equal(new URLSearchParams(app.window.location.search).get('redirect'), consent);
     app.setToken('new-session');
-    app.window.navigate(new URLSearchParams(app.window.location.search).get('redirect')!);
+    await app.window.navigate(new URLSearchParams(app.window.location.search).get('redirect')!);
     assert.deepEqual(app.rendered, ['Login', 'Authorize']);
     assert.equal(app.window.location.pathname + app.window.location.search, consent);
   });
 
   test('back/forward to consent stays within the SPA', async () => {
     const app = await router('/apps');
-    app.popstate(consent);
+    await app.popstate(consent);
     assert.deepEqual(app.navigations, []);
     assert.deepEqual(app.rendered, ['Apps', 'Authorize']);
   });
@@ -137,7 +163,7 @@ describe('SPA consent navigation', () => {
 
   test('other pages continue to navigate within the SPA', async () => {
     const app = await router('/apps');
-    app.window.navigate('/settings');
+    await app.window.navigate('/settings');
     assert.deepEqual(app.navigations, []);
     assert.deepEqual(app.rendered, ['Apps', 'Settings']);
   });

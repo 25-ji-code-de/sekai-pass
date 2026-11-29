@@ -41,7 +41,7 @@ class D1Adapter implements Adapter {
     const result = await this.db
       .prepare(
         `SELECT sessions.id AS session_id, sessions.user_id, sessions.expires_at,
-                users.username, users.email, users.display_name, users.avatar_url, users.bio
+                users.username, users.email, users.email_verified, users.display_name, users.avatar_url, users.bio
          FROM sessions
          INNER JOIN users ON sessions.user_id = users.id
          WHERE sessions.id = ?`
@@ -66,6 +66,7 @@ class D1Adapter implements Adapter {
         id: result.user_id as string,
         username: result.username as string,
         email: result.email as string,
+        email_verified: result.email_verified as number,
         display_name: result.display_name as string | null,
         avatar_url: result.avatar_url as string | null,
         bio: result.bio as string | null
@@ -128,6 +129,7 @@ export function initializeLucia(db: D1Database) {
       return {
         username: attributes.username,
         email: attributes.email,
+        emailVerified: attributes.email_verified === 1,
         displayName: attributes.display_name,
         avatarUrl: attributes.avatar_url,
         bio: attributes.bio
@@ -140,6 +142,7 @@ export interface DatabaseUser {
   id: string;
   username: string;
   email: string;
+  email_verified: number;
   display_name: string | null;
   avatar_url: string | null;
   bio: string | null;

@@ -16,6 +16,18 @@ export async function findEmailAccounts(db: D1Database, email: unknown) {
   return result.results;
 }
 
+/** A previously bound subject authenticates the original account. Only an
+ * authoritative proof of its unchanged, unique local email can verify it. */
+export async function verifyLinkedExternalEmail(db: D1Database, userId: string, identity: ExternalIdentity): Promise<void> {
+  if (!trustedExternalEmail(identity, identity.email)) return;
+  const email = normalizeEmail(identity.email);
+  await db.prepare(`UPDATE users SET email_verified = 1, email_verified_at = ?, updated_at = ?
+    WHERE id = ? AND email_verified = 0 AND lower(trim(email)) = ?
+    AND (SELECT COUNT(*) FROM users WHERE lower(trim(email)) = ?) = 1
+    AND EXISTS (SELECT 1 FROM oauth_accounts WHERE user_id = users.id AND provider = ? AND provider_user_id = ?)`)
+    .bind(Date.now(), Date.now(), userId, email, email, identity.provider, identity.subject).run();
+}
+
 /** Stable provider subject always wins. Email is only evidence for first linking. */
 export async function autoLinkExternalAccount(db: D1Database, identity: ExternalIdentity): Promise<string | null> {
   if (!trustedExternalEmail(identity, identity.email)) return null;

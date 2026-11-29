@@ -51,10 +51,12 @@ function navigate(path) {
   try { target = new URL(path, window.location.origin); } catch { target = new URL('/', window.location.origin); }
   if (target.origin !== window.location.origin || target.pathname.startsWith('/api/')) target = new URL('/', window.location.origin);
   window.history.pushState({}, '', target.pathname + target.search + target.hash);
-  render();
+  return render();
 }
 
-function render() {
+let renderVersion = 0;
+async function render() {
+  const version = ++renderVersion;
   const path = window.location.pathname;
   const route = routes[path] || routes['/'];
 
@@ -81,20 +83,17 @@ function render() {
         || target.pathname === '/login' || target.pathname === '/register'
         || (target.pathname === '/' && target.searchParams.has('redirect'))) {
         window.history.replaceState({}, '', '/');
-        renderDashboard(app, api, navigate);
-        return;
+        return render();
       }
       // Redirect to the specified path
       window.history.pushState({}, '', target.pathname + target.search + target.hash);
-      render();
-      return;
+      return render();
     }
 
     // If on public routes, redirect to dashboard
     if (path === '/login' || path === '/register' || path === '/about') {
       window.history.pushState({}, '', '/');
-      renderDashboard(app, api, navigate);
-      return;
+      return render();
     }
   }
 
@@ -106,7 +105,23 @@ function render() {
     return;
   }
 
-  route(app, api, navigate);
+  if (token && !publicRoutes.includes(path)) {
+    app.innerHTML = '<div class="container"><p role="status">正在检查账户状态……</p></div>';
+    try {
+      const user = await api.get('/auth/me');
+      if (version !== renderVersion || token !== localStorage.getItem('token')) return;
+      if (user.email_verified !== true) {
+        const destination = path + window.location.search + (window.location.hash || '');
+        window.history.replaceState({}, '', '/verify-email?continue=' + encodeURIComponent(destination));
+        return render();
+      }
+    } catch (error) {
+      if (version !== renderVersion) return;
+      app.innerHTML = '<div class="container"><p role="alert">无法检查账户状态，请刷新页面后重试。</p></div>';
+      return;
+    }
+  }
+  return route(app, api, navigate);
 }
 
 // Handle browser back/forward

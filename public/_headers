@@ -1,0 +1,27 @@
+# Also protect responses served directly by Workers Static Assets.
+/*
+  X-Frame-Options: DENY
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  Strict-Transport-Security: max-age=31536000
+  Content-Security-Policy: object-src 'none'; base-uri 'self'; frame-ancestors 'none'
+  Content-Security-Policy-Report-Only: default-src 'self'; script-src 'self' https://challenges.cloudflare.com https://js.hcaptcha.com; frame-src https://challenges.cloudflare.com https://*.hcaptcha.com; connect-src 'self' https://challenges.cloudflare.com https://hcaptcha.com https://*.hcaptcha.com https://storage.nightcord.de5.net https://upload.nightcord.de5.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: https://assets.nightcord.de5.net https://r2.nightcord.de5.net; object-src 'none'; base-uri 'self'; frame-ancestors 'none'
+
+# Icons have stable names: a short cache reduces repeated favicon revalidation
+# while allowing replacements to appear within an hour. Scripts keep revalidating.
+/favicon.ico
+  Cache-Control: public, max-age=3600
+/favicon.svg
+  Cache-Control: public, max-age=3600
+/favicon-96x96.png
+  Cache-Control: public, max-age=3600
+/logo.svg
+  Cache-Control: public, max-age=3600
+/apple-touch-icon.png
+  Cache-Control: public, max-age=3600
+/web-app-manifest-192x192.png
+  Cache-Control: public, max-age=3600
+/web-app-manifest-512x512.png
+  Cache-Control: public, max-age=3600
+/images/*
+  Cache-Control: public, max-age=3600

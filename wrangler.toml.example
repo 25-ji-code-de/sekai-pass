@@ -6,6 +6,7 @@
 #   HCAPTCHA_SITE_KEY    — hCaptcha site key（仅注册页使用）
 #   GOOGLE_CLIENT_ID / MICROSOFT_CLIENT_ID / GH_OAUTH_CLIENT_ID
 #   X_CLIENT_ID / LINUXDO_CLIENT_ID — 第三方登录公开 Client ID；留空即隐藏该 provider
+#   EMAIL_VERIFY_INBOX   — 已配置 Email Routing 的验证收件地址；留空关闭主动发信验证
 #   D1_DATABASE_ID       — sekai_pass_db 的 database ID
 #   KV_NAMESPACE_ID      — OIDC_KEYS KV namespace ID
 #   KV_PREVIEW_ID        — OIDC_KEYS preview KV namespace ID
@@ -22,7 +23,7 @@ ENVIRONMENT = "production"
 PUBLIC_ORIGIN = "https://id.nightcord.de5.net"
 EMAIL_FROM = "pass@sekai.cc.cd"
 # Set only after routing this exact address to the Worker and applying migration 005.
-EMAIL_VERIFY_INBOX = ""
+EMAIL_VERIFY_INBOX = "${EMAIL_VERIFY_INBOX}"
 TURNSTILE_SITE_KEY = "${TURNSTILE_SITE_KEY}"
 HCAPTCHA_SITE_KEY = "${HCAPTCHA_SITE_KEY}"
 GOOGLE_CLIENT_ID = "${GOOGLE_CLIENT_ID}"

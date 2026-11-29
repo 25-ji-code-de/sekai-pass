@@ -30,7 +30,7 @@ ID Token 与 UserInfo 均读取用户的真实验证状态，只在 `email` scop
 1. 注册 Mailjet 免费账号并验证注册邮箱，先实测 `/v3/REST/sender` 接受 `*@sekai.cc.cd`，再读取 `/v3/REST/dns/sekai.cc.cd` 返回的域名所有权、DKIM 和 SPF 记录。已有 SPF 须合并授权，不能添加第二条 SPF；已有有效 DMARC 策略保留。添加 DNS 后调用 `/v3/REST/dns/sekai.cc.cd/check`，确认 sender 为 `Active`，DKIM/SPF 为 `OK`。域名接入 Cloudflare 不等于通过邮件供应商审核，必须实际检查账号发信权限和投递结果。
    [免费方案](https://www.mailjet.com/pricing/)每月最多 6,000 封、每天最多 200 封，无需信用卡；只使用免费额度，不购买套餐或充值。账号或域名被拒绝、服务商限流或同步发送失败时返回 503，并退回用户本次发送额度。
 2. 在 [API Key 设置页](https://app.mailjet.com/account/apikeys)获取 API Key 和 Secret Key，分别通过 `wrangler secret put MAILJET_API_KEY`、`wrangler secret put MAILJET_SECRET_KEY` 保存；两项凭据都不放进 Wrangler 的公开变量。保留 `EMAIL_FROM=pass@sekai.cc.cd`、`PUBLIC_ORIGIN=https://id.nightcord.de5.net`。链接只使用固定配置的 HTTPS origin，不信任请求 Host。本地 `.dev.vars` 被 Git 忽略；未配置任一凭据时明确返回不可用，测试使用 HTTP 替身，不发送真实邮件。旧 Cloudflare `send_email` 绑定已移除。
-3. 部署前运行 `npm run migrate -- --remote`。迁移为旧账号增加默认 `0` 的验证状态，并创建验证、限流和登录票据表。脚本可重复执行；GitHub 部署工作流也在部署前运行迁移。
+3. 首次启用或新增数据库迁移时，由维护者在发布相关代码前手动运行 `npm run migrate -- --remote`。迁移为旧账号增加默认 `0` 的验证状态，并创建验证、限流和登录票据表。脚本可重复执行，会跳过已存在的列。GitHub 部署工作流只部署 Worker，不查询或迁移生产数据库；本机执行迁移时使用具备目标 D1 数据库权限的 Wrangler 登录凭据。
 4. 运行 `npm run type-check`、`node --test --test-concurrency=2 "test/*.test.ts"` 和 `npm run build` 后部署。
 5. 在开启强制邮箱验证前，必须使用管理员授权的真实收件地址确认邮件已投递并能完成验证。模拟邮件测试、DNS 检查或 HTTP 页面可访问都不能代替真实投递测试。
 
@@ -55,6 +55,8 @@ Cloudflare 的 `email()` 事件处理来信，没有接收验证凭据的公开 
 收到符合要求的邮件仅记录收到时间。页面每 10 秒检查一次状态（后台标签页暂停），用户须回到原登录会话点击“确认完成验证”；最终在一个 D1 事务中重新检查有效期、邮箱未变且没有重复账号，再标记已验证、消费一次性凭据。收到邮件本身不能重置密码、登录或绑定第三方账号。
 
 部署步骤：应用 `005_inbound_email_verification.sql`，启用域名的 Cloudflare Email Routing 并按其要求添加 MX、DKIM；SPF 合并 Mailjet 与 Cloudflare 授权，不创建第二条 SPF。为 `verify@sekai.cc.cd` 创建精确匹配的路由，Worker 动作为 `sekai-pass`，无需 catch-all。确认路由可用后配置 `EMAIL_VERIFY_INBOX=verify@sekai.cc.cd`；留空则隐藏备用入口。用真实邮件检查收到、原会话确认、重复确认拒绝，再记录投递结论。
+
+GitHub Actions 部署还需设置仓库 Variable `EMAIL_VERIFY_INBOX=verify@sekai.cc.cd`，工作流将它渲染进配置；只在本机配置该值不会传到 Actions。部署使用 `--keep-vars` 保留未在配置中声明的线上变量，但配置中的显式空值仍会覆盖线上值，因此启用收信验证后不能将该 Variable 留空。
 
 依据：[Cloudflare Email Workers 身份验证结果与运行时接口](https://developers.cloudflare.com/email-service/api/route-emails/email-handler/#authentication-results)。
 

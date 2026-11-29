@@ -135,6 +135,14 @@ npm run dev
 
 ### 9. 部署
 
+首次上线或 `migrations/` 有新增内容时，先使用有 D1 权限的本机 Wrangler 凭据手动执行迁移：
+
+```bash
+npm run migrate -- --remote
+```
+
+迁移成功后再推送触发 GitHub Actions，或执行下面的本机部署命令。GitHub Actions 不查询或迁移生产数据库；没有新增迁移时无需重复执行。
+
 ```bash
 npm run deploy
 ```

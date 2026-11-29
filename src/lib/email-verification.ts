@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomOAuthValue } from './external-auth.ts';
+import { sendVerificationEmail } from './mailjet.ts';
 
-export type EmailBindings = Pick<Env, 'EMAIL' | 'EMAIL_FROM' | 'PUBLIC_ORIGIN'>;
+export type EmailBindings = Pick<Env, 'EMAIL_FROM' | 'PUBLIC_ORIGIN'> & { MAILJET_API_KEY?: string; MAILJET_SECRET_KEY?: string };
 type EmailEnv = Partial<EmailBindings> & { DB: D1Database };
 export const EMAIL_VERIFICATION_TTL = 30 * 60 * 1000;
 
 export class EmailVerificationError extends Error {
   status: 400 | 409 | 429 | 503;
-  constructor(message: string, status: 400 | 409 | 429 | 503) {
+  code?: string;
+  retryAfter?: number;
+  constructor(message: string, status: 400 | 409 | 429 | 503, code?: string, retryAfter?: number) {
     super(message);
     this.status = status;
+    this.code = code;
+    this.retryAfter = retryAfter;
   }
 }
 
@@ -28,14 +33,48 @@ export async function hashAuthValue(value: string): Promise<string> {
   return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
-async function rateLimit(db: D1Database, key: string, max: number, windowMs: number, now: number) {
+type RateReservation = { key: string; resetAt: number };
+
+async function rateLimit(db: D1Database, key: string, max: number, windowMs: number, now: number): Promise<RateReservation> {
   const result = await db.prepare(`INSERT INTO auth_rate_limits (key, count, reset_at)
     VALUES (?, 1, ?) ON CONFLICT(key) DO UPDATE SET
     count = CASE WHEN reset_at <= ? THEN 1 ELSE count + 1 END,
     reset_at = CASE WHEN reset_at <= ? THEN excluded.reset_at ELSE reset_at END
-    WHERE reset_at <= ? OR count < ? RETURNING count`)
-    .bind(key, now + windowMs, now, now, now, max).first();
-  if (!result) throw new EmailVerificationError('发送过于频繁，请稍后再试。', 429);
+    WHERE reset_at <= ? OR count < ? RETURNING reset_at`)
+    .bind(key, now + windowMs, now, now, now, max).first<{ reset_at: number }>();
+  if (!result) {
+    const limit = await db.prepare('SELECT reset_at FROM auth_rate_limits WHERE key = ?')
+      .bind(key).first<{ reset_at: number }>();
+    const retryAfter = Math.max(1, Math.ceil(((limit?.reset_at ?? now + windowMs) - Date.now()) / 1000));
+    throw new EmailVerificationError(`发送过于频繁，请在 ${retryAfter} 秒后重试。`, 429, 'email_rate_limited', retryAfter);
+  }
+  return { key, resetAt: result.reset_at };
+}
+
+function refundReservations(db: D1Database, reservations: RateReservation[]) {
+  return reservations.flatMap(({ key, resetAt }) => [
+    db.prepare('UPDATE auth_rate_limits SET count = MAX(0, count - 1) WHERE key = ? AND reset_at = ?')
+      .bind(key, resetAt),
+    db.prepare('DELETE FROM auth_rate_limits WHERE key = ? AND reset_at = ? AND count = 0')
+      .bind(key, resetAt),
+  ]);
+}
+
+function deliveryError(error: unknown): EmailVerificationError {
+  const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : '';
+  // Log only a bounded machine code, never addresses, message content or links.
+  const providerCode = /^E_[A-Z_]{1,64}$/.test(code) ? code : error instanceof TypeError ? 'INVALID_PAYLOAD' : 'UNKNOWN';
+  const httpStatus = typeof error === 'object' && error !== null && 'httpStatus' in error ? error.httpStatus : undefined;
+  console.error(JSON.stringify({ event: 'email_verification_send_failed', provider_code: providerCode,
+    ...(typeof httpStatus === 'number' && Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599 ? { provider_http_status: httpStatus } : {}),
+  }));
+  if (providerCode === 'E_MAILJET_CONFIGURATION') {
+    return new EmailVerificationError('邮件服务暂时无法向此邮箱投递，请联系管理员。此次失败不占用发送额度。', 503, 'email_delivery_unavailable');
+  }
+  if (providerCode === 'E_MAILJET_QUOTA_EXCEEDED' || providerCode === 'E_MAILJET_RATE_LIMITED') {
+    return new EmailVerificationError('邮件服务暂时达到发送上限，请稍后重试。此次失败不占用你的发送额度。', 503, 'email_service_limited');
+  }
+  return new EmailVerificationError('验证邮件发送失败，请稍后重试。此次失败不占用发送额度。', 503, 'email_send_failed');
 }
 
 export async function requestEmailVerification(env: EmailEnv, userId: string, ip: string) {
@@ -55,35 +94,51 @@ export async function requestEmailVerification(env: EmailEnv, userId: string, ip
   } catch {
     throw new EmailVerificationError('邮件验证暂不可用，请稍后再试。', 503);
   }
-  if (!env.EMAIL || !normalizeEmail(env.EMAIL_FROM)) {
+  if (!env.MAILJET_API_KEY?.trim() || !env.MAILJET_SECRET_KEY?.trim() || !normalizeEmail(env.EMAIL_FROM)) {
     throw new EmailVerificationError('邮件验证暂不可用，请稍后再试。', 503);
   }
 
   const now = Date.now();
-  // D1 conditional writes enforce limits across concurrent Workers/regions.
-  await rateLimit(env.DB, `verify:minute:${userId}`, 1, 60_000, now);
-  await rateLimit(env.DB, `verify:hour:${userId}`, 5, 3_600_000, now);
-  await rateLimit(env.DB, `verify:ip:${await hashAuthValue(ip)}`, 20, 3_600_000, now);
+  // Reserve before sending to prevent concurrent sends. Refund every acquired
+  // bucket if a later limit, storage operation or provider call fails.
+  const reservations: RateReservation[] = [];
   const token = randomOAuthValue();
   const tokenHash = await hashAuthValue(token);
-  await env.DB.prepare(`INSERT INTO email_verifications (user_id, email, token_hash, expires_at)
-    VALUES (?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET
-    email = excluded.email, token_hash = excluded.token_hash, expires_at = excluded.expires_at`)
-    .bind(userId, user.email, tokenHash, now + EMAIL_VERIFICATION_TTL).run();
+  let previous: { email: string; token_hash: string; expires_at: number } | null = null;
   // Fragments never reach HTTP logs or referrers. GET never verifies an address.
   const link = `${origin.origin}/verify-email#token=${token}`;
   const text = `请在登录 SEKAI Pass 原账号的浏览器中打开以下链接，并点击确认验证：\n\n${link}\n\n链接在 30 分钟内有效。若非本人操作，请忽略此邮件。`;
   try {
-    await env.EMAIL.send({
-      from: { email: env.EMAIL_FROM!, name: 'SEKAI Pass' }, to: email,
-      subject: '验证你的 SEKAI Pass 邮箱', text,
-      html: `<p>请在登录 SEKAI Pass 原账号的浏览器中打开链接，确认验证邮箱。</p><p><a href="${link}">验证邮箱</a></p><p>链接在 30 分钟内有效。若非本人操作，请忽略此邮件。</p>`,
-    });
-  } catch {
-    await env.DB.prepare('DELETE FROM email_verifications WHERE user_id = ? AND token_hash = ?')
-      .bind(userId, tokenHash).run();
-    // Provider errors may include recipient addresses; do not log the payload.
-    throw new EmailVerificationError('验证邮件发送失败，请稍后重试。', 503);
+    reservations.push(await rateLimit(env.DB, `verify:minute:${userId}`, 1, 60_000, now));
+    reservations.push(await rateLimit(env.DB, `verify:hour:${userId}`, 5, 3_600_000, now));
+    reservations.push(await rateLimit(env.DB, `verify:ip:${await hashAuthValue(ip)}`, 20, 3_600_000, now));
+    previous = await env.DB.prepare('SELECT email, token_hash, expires_at FROM email_verifications WHERE user_id = ?')
+      .bind(userId).first();
+    await env.DB.prepare(`INSERT INTO email_verifications (user_id, email, token_hash, expires_at)
+      VALUES (?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET
+      email = excluded.email, token_hash = excluded.token_hash, expires_at = excluded.expires_at`)
+      .bind(userId, user.email, tokenHash, now + EMAIL_VERIFICATION_TTL).run();
+    try {
+      await sendVerificationEmail(env.MAILJET_API_KEY, env.MAILJET_SECRET_KEY, {
+        from: { name: 'SEKAI Pass', email: normalizeEmail(env.EMAIL_FROM)! }, to: email,
+        subject: '验证你的 SEKAI Pass 邮箱', text,
+      });
+    } catch (error) { throw deliveryError(error); }
+  } catch (error) {
+    if (!reservations.length) throw error;
+    const cleanup = refundReservations(env.DB, reservations);
+    if (previous && previous.expires_at > Date.now()) {
+      // A failed resend must not invalidate a previously delivered link. The
+      // compare-and-swap must not overwrite a newer send or consumed token.
+      cleanup.push(env.DB.prepare(`UPDATE email_verifications SET email = ?, token_hash = ?, expires_at = ?
+        WHERE user_id = ? AND token_hash = ?`)
+        .bind(previous.email, previous.token_hash, previous.expires_at, userId, tokenHash));
+    } else {
+      cleanup.push(env.DB.prepare('DELETE FROM email_verifications WHERE user_id = ? AND token_hash = ?')
+        .bind(userId, tokenHash));
+    }
+    await env.DB.batch(cleanup);
+    throw error;
   }
   return { verified: false, sent: true };
 }

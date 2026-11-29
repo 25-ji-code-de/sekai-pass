@@ -70,7 +70,7 @@ export async function renderVerifyEmail(app, api, navigate) {
       return;
     }
     status.textContent = verificationToken ? '请核对上方账号和邮箱，然后确认验证。'
-      : params.get('sent') === '1' ? '验证邮件已发送，请查看收件箱或垃圾邮件文件夹。链接在 30 分钟内有效。'
+      : params.get('sent') === '1' ? '验证邮件已提交发送，请查看收件箱或垃圾邮件文件夹。链接在 30 分钟内有效；收件方仍可能延迟或拒收。'
       : '验证邮箱后，可使用可信的同邮箱第三方账号直接登录。';
     confirm.hidden = !verificationToken;
     send.classList.toggle('btn-secondary', !!verificationToken);
@@ -96,7 +96,7 @@ export async function renderVerifyEmail(app, api, navigate) {
     setLoading(send, true);
     try {
       const result = await api.post('/auth/email/send', {}, { headers: api.getAuthHeaders() });
-      status.textContent = result.verified ? '邮箱已验证。' : '验证邮件已发送。请查看收件箱或垃圾邮件文件夹；再次发送需间隔 60 秒。';
+      status.textContent = result.verified ? '邮箱已验证。' : '验证邮件已提交发送，请查看收件箱或垃圾邮件文件夹。收件方仍可能延迟或拒收；再次发送需间隔 60 秒。';
       if (result.verified) { send.hidden = true; confirm.hidden = true; }
       else send.textContent = '重新发送验证邮件';
     } catch (error) { showError(error.message || '发送失败，请稍后再试。'); }

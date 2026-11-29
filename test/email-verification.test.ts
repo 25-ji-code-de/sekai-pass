@@ -10,6 +10,7 @@ import { requestEmailVerification, hashAuthValue } from '../src/lib/email-verifi
 import { readAuthTicket, saveAuthTicket, ticketCookieName } from '../src/lib/auth-tickets.ts';
 import { buildIDTokenClaims } from '../src/lib/id-token.ts';
 import { createChallengeState } from '../src/lib/pow.ts';
+import { sendVerificationEmail, type VerificationEmail } from '../src/lib/mailjet.ts';
 
 const origin = 'https://pass.example';
 function setup(t: TestContext) {
@@ -37,11 +38,30 @@ function setup(t: TestContext) {
       } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
     },
   } as unknown as D1Database;
-  const mails: { to: string; text: string; html: string; from: { email: string } }[] = [];
+  const mails: VerificationEmail[] = [];
+  const mailRequests: RequestInit[] = [];
+  const emailTransport = {
+    async send(message: VerificationEmail): Promise<Response> {
+      mails.push(message);
+      return Response.json({ Messages: [{ Status: 'success', To: [{ Email: message.to, MessageID: 123, MessageHref: 'https://api.mailjet.com/v3/message/123' }] }] }, { status: 201 });
+    },
+  };
+  function mockFetch(handler: typeof fetch = async () => { throw new Error('Unexpected external request'); }) {
+    t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input) === 'https://api.mailjet.com/v3.1/send') {
+        mailRequests.push(init!);
+        const body = JSON.parse(String(init?.body));
+        const message = body.Messages[0];
+        return emailTransport.send({ from: { name: message.From.Name, email: message.From.Email }, to: message.To[0].Email, subject: message.Subject, text: message.TextPart });
+      }
+      return handler(input, init);
+    });
+  }
+  mockFetch();
   const kv = new Map<string, string>();
   const env = {
     DB: db, EMAIL_FROM: 'pass@sekai.cc.cd', PUBLIC_ORIGIN: origin,
-    EMAIL: { async send(message: any) { mails.push(message); return { messageId: 'test' }; } },
+    MAILJET_API_KEY: 'mailjet_test_public', MAILJET_SECRET_KEY: 'mailjet_test_secret',
     GITHUB_CLIENT_ID: 'client', GITHUB_CLIENT_SECRET: 'secret',
     HCAPTCHA_SECRET_KEY: 'test-secret',
     KV: { get: async (key: string) => kv.get(key) ?? null, put: async (key: string, value: string) => { kv.set(key, value); }, delete: async (key: string) => { kv.delete(key); } },
@@ -65,7 +85,7 @@ function setup(t: TestContext) {
     return { provider: 'github', subject: '123', email: 'alice@example.com', emailVerified: true, emailAuthority: true, displayName: 'Alice', avatarUrl: null, ...overrides };
   }
   function mockGitHub(email = 'alice@example.com', verified = true, id = 123) {
-    t.mock.method(globalThis, 'fetch', async (input: string | URL | Request) => {
+    mockFetch(async (input: string | URL | Request) => {
       const url = String(input);
       if (url.endsWith('/login/oauth/access_token')) return Response.json({ access_token: 'upstream' });
       if (url.endsWith('/user/emails')) return Response.json([{ email, primary: true, verified }]);
@@ -79,20 +99,31 @@ function setup(t: TestContext) {
     const state = new URL((await response.json()).authorization_url).searchParams.get('state')!;
     return { state, cookie: response.headers.get('set-cookie')!.split(';')[0] };
   }
-  return { sqlite, db, env, mails, kv, addUser, request, token, identity, mockGitHub, start };
+  return { sqlite, db, env, mails, mailRequests, emailTransport, mockFetch, kv, addUser, request, token, identity, mockGitHub, start };
 }
 
 test('email verification uses stored proof, current account and a single-use token', async t => {
-  const { request, mails, sqlite, token } = setup(t);
+  const { request, mails, mailRequests, sqlite, token } = setup(t);
   assert.equal((await request('/api/auth/email/send', {}, null)).status, 401);
   const sent = await request('/api/auth/email/send', {});
   assert.equal(sent.status, 200);
   assert.equal(sent.headers.get('cache-control'), 'no-store');
   assert.equal(mails[0].to, 'alice@example.com');
-  assert.equal(mails[0].from.email, 'pass@sekai.cc.cd');
+  assert.deepEqual(mails[0].from, { name: 'SEKAI Pass', email: 'pass@sekai.cc.cd' });
   const secret = token();
   const row = sqlite.prepare('SELECT * FROM email_verifications').get()!;
   assert.equal(row.token_hash, await hashAuthValue(secret));
+  const headers = new Headers(mailRequests[0].headers);
+  assert.equal(headers.get('Authorization'), `Basic ${btoa('mailjet_test_public:mailjet_test_secret')}`);
+  const payload = JSON.parse(String(mailRequests[0].body));
+  assert.equal(payload.Messages.length, 1);
+  assert.deepEqual(payload.Messages[0].To, [{ Email: 'alice@example.com' }]);
+  assert.equal(payload.Messages[0].TextPart, mails[0].text);
+  assert.equal(payload.Messages[0].TrackClicks, 'disabled');
+  assert.equal(payload.Messages[0].TrackOpens, 'disabled');
+  assert.notEqual(payload.SandboxMode, true);
+  assert.equal(mailRequests[0].redirect, 'manual');
+  assert.ok(mailRequests[0].signal instanceof AbortSignal);
   assert.ok(!JSON.stringify(row).includes(secret));
   assert.equal((await request('/api/auth/email/verify', { token: secret }, null)).status, 401);
   assert.equal((await request('/api/auth/email/verify', { token: secret }, 'bob')).status, 400);
@@ -137,12 +168,170 @@ test('resend supersedes old tokens and concurrent sends obey per-account throttl
 });
 
 test('failed or missing email transport never marks an address verified', async t => {
-  const { env, db, sqlite } = setup(t);
+  const { env, db, sqlite, emailTransport } = setup(t);
   await assert.rejects(requestEmailVerification({ DB: db }, 'alice', 'ip'), /暂不可用/);
-  env.EMAIL!.send = async () => { throw new Error('private upstream detail'); };
+  emailTransport.send = async () => { throw new Error('private upstream detail'); };
   await assert.rejects(requestEmailVerification(env, 'alice', 'ip'), /发送失败/);
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM email_verifications').get()!.n, 0);
   assert.equal(sqlite.prepare('SELECT email_verified FROM users WHERE id = ?').get('alice')!.email_verified, 0);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM auth_rate_limits').get()!.n, 0);
+});
+
+test('provider rejection refunds all limits, reports a useful error and permits immediate retry', async t => {
+  const { emailTransport, request, sqlite, mails } = setup(t);
+  const send = emailTransport.send;
+  const logs: string[] = [];
+  t.mock.method(console, 'error', (entry: string) => logs.push(entry));
+  emailTransport.send = async () => Response.json({ ErrorCode: 'send-0008', ErrorMessage: 'private alice@example.com token=secret' }, { status: 403 });
+  for (let i = 0; i < 6; i++) {
+    const response = await request('/api/auth/email/send', {});
+    assert.equal(response.status, 503, 'failed attempts never exhaust the minute or hourly quota');
+    const result = await response.json();
+    assert.equal(result.code, 'email_delivery_unavailable');
+    assert.match(result.error, /不占用发送额度/);
+    assert.equal(response.headers.get('Retry-After'), null);
+  }
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM auth_rate_limits').get()!.n, 0);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM email_verifications').get()!.n, 0);
+  assert.ok(logs.every(entry => JSON.parse(entry).provider_code === 'E_MAILJET_CONFIGURATION'));
+  assert.ok(logs.every(entry => !entry.includes('alice@example.com') && !entry.includes('secret')));
+  emailTransport.send = send;
+  assert.equal((await request('/api/auth/email/send', {})).status, 200);
+  assert.equal(mails.length, 1);
+  const limited = await request('/api/auth/email/send', {});
+  assert.equal(limited.status, 429);
+  assert.ok(Number(limited.headers.get('Retry-After')) > 0);
+  assert.equal(sqlite.prepare('SELECT count FROM auth_rate_limits WHERE key = ?').get('verify:hour:alice')!.count, 1);
+});
+
+for (const scenario of [
+  { name: 'sending quota exhausted', status: 402, body: {}, code: 'email_service_limited' },
+  { name: 'suspended account', status: 401, body: { ErrorCode: 'mj-0001' }, code: 'email_delivery_unavailable' },
+  { name: 'domain not authenticated', status: 403, body: { ErrorCode: 'send-0008' }, code: 'email_delivery_unavailable' },
+  { name: 'provider throttling', status: 429, body: {}, code: 'email_service_limited' },
+  { name: 'invalid key', status: 401, body: { ErrorCode: 'mj-0015' }, code: 'email_delivery_unavailable' },
+  { name: 'provider outage', status: 503, body: {}, code: 'email_send_failed' },
+  { name: 'redirect instead of provider response', status: 302, body: {}, code: 'email_send_failed' },
+  { name: 'successful HTTP response without an email ID', status: 201, body: { success: true }, code: 'email_send_failed' },
+  { name: 'sandbox success without delivery', status: 200, body: { Messages: [{ Status: 'success', To: [{ Email: 'alice@example.com' }] }] }, code: 'email_send_failed' },
+  { name: 'nested error despite HTTP success', status: 200, body: { Messages: [{ Status: 'error', Errors: [{ StatusCode: 403, ErrorCode: 'send-0008', ErrorMessage: 'private alice@example.com token=secret' }] }] }, code: 'email_delivery_unavailable' },
+  { name: 'nested rate limit despite HTTP success', status: 201, body: { Messages: [{ Status: 'error', Errors: [{ StatusCode: 429 }] }] }, code: 'email_service_limited' },
+  { name: 'success for the wrong recipient', status: 201, body: { Messages: [{ Status: 'success', To: [{ Email: 'bob@example.com', MessageID: 123 }] }] }, code: 'email_send_failed' },
+  { name: 'success contradicting an error', status: 201, body: { Messages: [{ Status: 'success', Errors: [{ StatusCode: 403 }], To: [{ Email: 'alice@example.com', MessageID: 123 }] }] }, code: 'email_send_failed' },
+  { name: 'scheduled instead of accepted', status: 202, body: { Messages: [{ Status: 'success', To: [{ Email: 'alice@example.com', MessageID: 123 }] }] }, code: 'email_send_failed' },
+]) {
+  test(`Mailjet ${scenario.name} never reports sent or spends user quota`, async t => {
+    const { request, sqlite, emailTransport } = setup(t);
+    emailTransport.send = async () => Response.json(scenario.body, { status: scenario.status });
+    const response = await request('/api/auth/email/send', {});
+    assert.equal(response.status, 503);
+    const body = await response.json();
+    assert.equal(body.code, scenario.code);
+    assert.equal(body.sent, undefined);
+    assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM auth_rate_limits').get()!.n, 0);
+    assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM email_verifications').get()!.n, 0);
+  });
+}
+
+test('either missing Mailjet credential fails before reserving quota or attempting a network call', async t => {
+  const { env, request, sqlite, mailRequests } = setup(t);
+  for (const key of ['MAILJET_API_KEY', 'MAILJET_SECRET_KEY'] as const) {
+    const value = env[key];
+    delete env[key];
+    assert.equal((await request('/api/auth/email/send', {})).status, 503);
+    assert.equal(mailRequests.length, 0);
+    assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM auth_rate_limits').get()!.n, 0);
+    env[key] = value;
+  }
+});
+
+test('Mailjet request timeout refunds quota and never logs the transport error details', async t => {
+  const { request, sqlite } = setup(t);
+  const logs: string[] = [];
+  t.mock.method(console, 'error', (entry: string) => logs.push(entry));
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    assert.equal(ms, 15000);
+    return AbortSignal.abort(new DOMException('secret payload', 'TimeoutError'));
+  });
+  t.mock.method(globalThis, 'fetch', async (_input: unknown, init: RequestInit) => {
+    init.signal!.throwIfAborted();
+    throw new Error('expected abort');
+  });
+  assert.equal((await request('/api/auth/email/send', {})).status, 503);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM auth_rate_limits').get()!.n, 0);
+  assert.ok(logs.every(entry => !entry.includes('secret')));
+  assert.equal(JSON.parse(logs[0]).provider_code, 'E_MAILJET_TIMEOUT');
+});
+
+test('Mailjet preserves 64-bit message IDs without following provider URLs', async t => {
+  const message = { from: { name: 'SEKAI Pass', email: 'pass@sekai.cc.cd' }, to: 'alice@example.com', subject: 'test', text: 'test' };
+  let href = 'https://api.mailjet.com/v3/message/576460757329889862';
+  let requests = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    requests++;
+    return new Response(`{"Messages":[{"Status":"success","To":[{"Email":"alice@example.com","MessageID":576460757329889862,"MessageHref":"${href}"}]}]}`, { status: 201 });
+  });
+  assert.equal(await sendVerificationEmail('public', 'secret', message), '576460757329889862');
+  href = 'https://other.example/collect';
+  await assert.rejects(sendVerificationEmail('public', 'secret', message), /E_MAILJET_INVALID_RESPONSE/);
+  assert.equal(requests, 2, 'the only requests are the two send attempts');
+});
+
+test('hour or IP denial refunds earlier reservations without consuming additional allowance', async t => {
+  const { request, sqlite, mails } = setup(t);
+  const ipKey = 'verify:ip:' + await hashAuthValue('192.0.2.1');
+  for (const [key, max] of [['verify:hour:alice', 5], [ipKey, 20]] as const) {
+    sqlite.exec('DELETE FROM auth_rate_limits');
+    sqlite.prepare('INSERT INTO auth_rate_limits VALUES (?, ?, ?)').run(key, max, Date.now() + 120000);
+    const response = await request('/api/auth/email/send', {});
+    assert.equal(response.status, 429);
+    assert.ok(Number(response.headers.get('Retry-After')) > 60);
+    assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM auth_rate_limits').get()!.n, 1);
+    assert.equal(sqlite.prepare('SELECT count FROM auth_rate_limits WHERE key = ?').get(key)!.count, max);
+  }
+  assert.equal(mails.length, 0);
+});
+
+test('an in-flight send excludes concurrent requests and refunds its reservation if it fails', async t => {
+  const { emailTransport, request, sqlite } = setup(t);
+  const send = emailTransport.send;
+  let entered!: () => void, rejectSend!: (error: Error) => void;
+  const enteredSend = new Promise<void>(resolve => { entered = resolve; });
+  emailTransport.send = () => { entered(); return new Promise((_, reject) => { rejectSend = reject; }); };
+  const pending = request('/api/auth/email/send', {});
+  await enteredSend;
+  assert.equal((await request('/api/auth/email/send', {})).status, 429);
+  rejectSend(new Error('unavailable'));
+  assert.equal((await pending).status, 503);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM auth_rate_limits').get()!.n, 0);
+  emailTransport.send = send;
+  assert.equal((await request('/api/auth/email/send', {})).status, 200);
+});
+
+test('a failed resend preserves the previously delivered token and successful-send quota', async t => {
+  const { emailTransport, request, sqlite, token } = setup(t);
+  await request('/api/auth/email/send', {});
+  const previous = token();
+  sqlite.exec("DELETE FROM auth_rate_limits WHERE key LIKE 'verify:minute:%'");
+  emailTransport.send = async () => { throw new Error('unavailable'); };
+  assert.equal((await request('/api/auth/email/send', {})).status, 503);
+  assert.equal(sqlite.prepare("SELECT count FROM auth_rate_limits WHERE key = 'verify:hour:alice'").get()!.count, 1);
+  assert.equal((await request('/api/auth/email/verify', { token: previous })).status, 200);
+});
+
+test('rollback does not erase a newer rate-limit window or overwrite a newer verification token', async t => {
+  const { emailTransport, request, sqlite } = setup(t);
+  let entered!: () => void, rejectSend!: (error: Error) => void;
+  const enteredSend = new Promise<void>(resolve => { entered = resolve; });
+  emailTransport.send = () => { entered(); return new Promise((_, reject) => { rejectSend = reject; }); };
+  const pending = request('/api/auth/email/send', {});
+  await enteredSend;
+  sqlite.exec('UPDATE auth_rate_limits SET reset_at = reset_at + 3600000');
+  sqlite.exec("UPDATE email_verifications SET token_hash = 'newer-token'");
+  rejectSend(new Error('unavailable'));
+  assert.equal((await pending).status, 503);
+  assert.equal(sqlite.prepare('SELECT SUM(count) AS n FROM auth_rate_limits').get()!.n, 3);
+  assert.equal(sqlite.prepare('SELECT token_hash FROM email_verifications').get()!.token_hash, 'newer-token');
 });
 
 test('auto-link requires a trusted proof, verified local email, and exactly one account', async t => {
@@ -314,8 +503,8 @@ test('userinfo returns the actual verified claim and never discloses it without 
 });
 
 test('password signup normalizes email, sends verification and remains unverified', async t => {
-  const { request, kv, sqlite, mails } = setup(t);
-  t.mock.method(globalThis, 'fetch', async () => Response.json({ success: true }));
+  const { request, kv, sqlite, mails, mockFetch } = setup(t);
+  mockFetch(async () => Response.json({ success: true }));
   const state = { ...createChallengeState('192.0.2.1'), captchaProvider: 'hcaptcha' };
   kv.set('challenge:signup', JSON.stringify(state));
   const response = await request('/api/auth/register', {
@@ -336,8 +525,8 @@ test('password signup normalizes email, sends verification and remains unverifie
 
 for (const changedEmail of [false, true]) {
   test(`social signup ${changedEmail ? 'does not transfer proof to an edited email' : 'stores trusted email verification'}`, async t => {
-    const { request, kv, db, identity, sqlite, mails } = setup(t);
-    t.mock.method(globalThis, 'fetch', async () => Response.json({ success: true }));
+    const { request, kv, db, identity, sqlite, mails, mockFetch } = setup(t);
+    mockFetch(async () => Response.json({ success: true }));
     kv.set('challenge:social', JSON.stringify({ ...createChallengeState('192.0.2.1'), captchaProvider: 'hcaptcha' }));
     const ticket = randomOAuthValue(), browser = randomOAuthValue();
     await saveAuthTicket(db, 'external:pending', ticket, browser,

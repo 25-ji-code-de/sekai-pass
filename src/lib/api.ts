@@ -493,7 +493,10 @@ apiRouter.post('/auth/email/send', async (c) => {
   try {
     return c.json(await requestEmailVerification(c.env, user.id, clientIp(c)));
   } catch (error) {
-    if (error instanceof EmailVerificationError) return c.json({ error: error.message }, error.status);
+    if (error instanceof EmailVerificationError) {
+      if (error.retryAfter) c.header('Retry-After', String(error.retryAfter));
+      return c.json({ error: error.message, code: error.code, retry_after: error.retryAfter }, error.status);
+    }
     return c.json({ error: '暂时无法发送验证邮件，请稍后重试。' }, 503);
   }
 });
